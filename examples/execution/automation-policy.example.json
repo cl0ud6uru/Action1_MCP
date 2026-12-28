@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "enabled": false,
+  "actions": [
+    {
+      "id": "collect-time-service-status",
+      "name": "Collect Windows Time service status",
+      "kind": "automation",
+      "sourceId": "REPLACE_AUTOMATION_ID",
+      "organizationId": "REPLACE_ORGANIZATION_ID",
+      "definitionHash": "REPLACE_WITH_64_CHARACTER_HASH_FROM_INSPECTION",
+      "allowedEndpointIds": ["REPLACE_TEST_ENDPOINT_ID"],
+      "maxEndpoints": 1,
+      "parameters": {}
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "enabled": false,
+  "campaigns": {
+    "enabled": true,
+    "maxEndpoints": 100,
+    "waveSize": 25,
+    "windowMinutes": 720
+  },
+  "profiles": [
+    {
+      "id": "workstation-security",
+      "name": "Critical and Important workstation updates",
+      "mode": "all",
+      "organizationId": "REPLACE_ORGANIZATION_ID",
+      "allowedGroupNames": ["REPLACE_EXACT_GROUP"],
+      "updateSelection": {
+        "includeSecuritySeverities": ["Critical", "Important"],
+        "requireCatalogApproval": true
+      },
+      "chromeActionId": "patch-chrome",
+      "edgeActionId": "patch-edge",
+      "rebootActionId": "patch-reboot",
+      "maxEndpoints": 100,
+      "executionWindowMinutes": 60,
+      "dispatchWindowMinutes": 30,
+      "retryTransientDownloads": true,
+      "scriptsReviewedNoRebootOrExcludedProducts": false,
+      "browserProcessClosureApproved": false
+    }
+  ]
+}

@@ -29,3 +29,24 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+
+# Local execution policies and private run journals
+execution-policy.json
+patch-policy.json
+patch-inspection.json
+patch-execution-policy.json
+execution-state/
+admin-config/
+
+
+# Local configuration, credentials and operational notes
+.aws/
+.codex/
+.agents/
+*.pem
+*.key
+*.pfx
+*.p12
+*.local.yaml
+*.production.yaml
+compose.portainer*.yaml

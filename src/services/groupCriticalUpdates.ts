@@ -45,6 +45,26 @@ export function criticalUpdatesOnly(updates: MissingUpdate[]): MissingUpdate[] {
   return updates.filter((update) => /critical/i.test(update.securitySeverity ?? ""));
 }
 
+export type MinSeverity = "Critical" | "Important" | "Unspecified" | "All";
+
+const SEVERITY_RANK: Record<string, number> = {
+  critical: 3,
+  important: 2,
+  unspecified: 1,
+};
+
+export function updatesMeetingSeverity(
+  updates: MissingUpdate[],
+  minSeverity: MinSeverity,
+): MissingUpdate[] {
+  if (minSeverity === "All") return updates;
+  const threshold = SEVERITY_RANK[minSeverity.toLowerCase()] ?? 1;
+  return updates.filter((u) => {
+    const rank = SEVERITY_RANK[(u.securitySeverity ?? "").toLowerCase()];
+    return rank !== undefined && rank >= threshold;
+  });
+}
+
 export function aggregateCriticalUpdates(
   details: EndpointUpdateDetail[],
 ): CriticalUpdateAggregate[] {

@@ -39,12 +39,17 @@ export interface Endpoint {
   id: string;
   name: string;
   status?: string | undefined;
+  ipAddress?: string | undefined;
   platform?: string | undefined;
   os?: string | undefined;
   lastSeen?: string | undefined;
   user?: string | undefined;
   missingCriticalUpdates?: number | undefined;
   missingOtherUpdates?: number | undefined;
+  criticalVulnerabilities?: number | undefined;
+  otherVulnerabilities?: number | undefined;
+  updateStatus?: string | undefined;
+  vulnerabilityStatus?: string | undefined;
   rebootRequired?: boolean | undefined;
   groups?: string[] | undefined;
 }
@@ -71,6 +76,8 @@ export interface MissingUpdate {
   recommended?: string | undefined;
   packageStatus?: string | undefined;
   version?: string | undefined;
+  versionId?: string | undefined;
+  securityCves?: string[] | undefined;
   securitySeverity?: string | undefined;
   approvalStatus?: string | undefined;
   organizationApprovalStatus?: string | undefined;
@@ -90,5 +97,6 @@ export interface AutomationRun {
   startedAt: string;
   finishedAt?: string | undefined;
   targetEndpoints: string[];
+  targetDetails?: { id: string | null; name: string | null }[];
   raw?: unknown | undefined;
 }

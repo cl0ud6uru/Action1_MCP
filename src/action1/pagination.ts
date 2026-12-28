@@ -12,6 +12,7 @@ export function extractItems<T>(payload: unknown): T[] {
     envelope.results ??
     envelope.endpoints ??
     envelope.organizations ??
+    envelope.updates ??
     []
   );
 }

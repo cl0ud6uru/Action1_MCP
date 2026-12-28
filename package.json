@@ -8,14 +8,24 @@
     "action1-mcp": "dist/index.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "npm run build:server && npm run build:widgets && npm run build:admin",
+    "build:server": "tsc -p tsconfig.json",
+    "build:widgets": "node scripts/build-widgets.mjs",
+    "build:admin": "node scripts/build-admin.mjs",
+    "typecheck:widgets": "tsc -p widgets/tsconfig.json",
+    "typecheck:admin": "tsc -p admin/tsconfig.json",
+    "preview:widgets": "vite widgets/preview",
     "start": "node dist/index.js",
+    "start:http": "node dist/http.js",
     "dev": "tsx src/index.ts",
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",
     "test": "vitest run --exclude test/integration.test.ts",
     "test:integration": "vitest run test/integration.test.ts",
-    "test:watch": "vitest --exclude test/integration.test.ts"
+    "test:watch": "vitest --exclude test/integration.test.ts",
+    "execution:inspect": "tsx src/execution/inspect.ts",
+    "patch:inspect": "tsx src/patch/inspect.ts",
+    "test:chrome-script": "pwsh -NoProfile -File test/chrome-download.test.ps1"
   },
   "repository": {
     "type": "git",
@@ -26,18 +36,20 @@
   "license": "MIT",
   "devDependencies": {
     "@eslint/js": "10.0.1",
+    "@modelcontextprotocol/ext-apps": "^1.7.4",
     "@types/node": "25.9.1",
     "eslint": "10.4.0",
     "prettier": "3.8.3",
     "tsx": "4.21.0",
     "typescript": "6.0.3",
     "typescript-eslint": "8.59.4",
+    "vite": "^8.1.3",
+    "vite-plugin-singlefile": "^2.3.3",
     "vitest": "4.1.7"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.29.0",
     "dotenv": "17.4.2",
-    "undici": "8.3.0",
     "zod": "4.4.3"
   }
 }

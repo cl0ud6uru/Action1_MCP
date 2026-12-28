@@ -1,0 +1,43 @@
+name: action1-mcp
+
+services:
+  action1-mcp:
+    image: action1-mcp:latest
+    restart: unless-stopped
+    ports:
+      - "${MCP_HOST_PORT:-3000}:3000"
+    environment:
+      # Required secrets — supply these through your local environment
+      ACTION1_CLIENT_ID: "${ACTION1_CLIENT_ID}"
+      ACTION1_CLIENT_SECRET: "${ACTION1_CLIENT_SECRET}"
+
+      # Optional overrides — defaults are safe for production
+      ACTION1_BASE_URL: "${ACTION1_BASE_URL:-https://app.action1.com/api/3.0}"
+      ACTION1_READ_API_VERSION: "${ACTION1_READ_API_VERSION:-3.0}"
+      ACTION1_DEFAULT_ORG_ID: "${ACTION1_DEFAULT_ORG_ID:-}"
+      ACTION1_MAX_RPM: "${ACTION1_MAX_RPM:-25}"
+      ACTION1_LOG_LEVEL: "${ACTION1_LOG_LEVEL:-info}"
+      ACTION1_LONG_RATE_LIMIT_RETRY: "${ACTION1_LONG_RATE_LIMIT_RETRY:-false}"
+      ACTION1_ADMIN_ENABLED: "${ACTION1_ADMIN_ENABLED:-false}"
+      ACTION1_WIDGETS_ENABLED: "${ACTION1_WIDGETS_ENABLED:-false}"
+      ACTION1_ADMIN_USERNAME: "${ACTION1_ADMIN_USERNAME:-}"
+      ACTION1_ADMIN_PASSWORD: "${ACTION1_ADMIN_PASSWORD:-}"
+      ACTION1_ADMIN_CONFIG_DIR: "${ACTION1_ADMIN_CONFIG_DIR:-/app/admin-config}"
+
+      MCP_BEARER_TOKEN: "${MCP_BEARER_TOKEN:?Set a distinct MCP bearer token of at least 32 characters}"
+      MCP_PUBLIC_URL: "${MCP_PUBLIC_URL:-http://127.0.0.1:3000}"
+      MCP_ALLOWED_HOSTS: "${MCP_ALLOWED_HOSTS:-}"
+
+      # HTTP transport — internal bind address, not user-settable
+      MCP_PORT: "3000"
+      MCP_HOST: "0.0.0.0"
+    volumes:
+      - admin-config:/app/admin-config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  admin-config:

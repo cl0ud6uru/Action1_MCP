@@ -11,6 +11,7 @@ export interface PageEnvelope<T> {
   results?: T[];
   endpoints?: T[];
   organizations?: T[];
+  updates?: T[];
   next_page?: string | null;
   nextPage?: string | null;
   from?: number;
@@ -26,4 +27,5 @@ export interface Action1ClientOptions {
   longRateLimitRetry?: boolean;
   fetchFn?: typeof fetch;
   sleepFn?: (ms: number) => Promise<void>;
+  nowFn?: () => number;
 }

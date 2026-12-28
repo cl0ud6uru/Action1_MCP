@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "enabled": false,
+  "actions": [
+    {
+      "id": "check-dns-settings",
+      "name": "Check DNS Settings",
+      "kind": "script",
+      "sourceId": "REPLACE_SCRIPT_ID",
+      "organizationId": "REPLACE_ORGANIZATION_ID",
+      "definitionHash": "REPLACE_WITH_64_CHARACTER_HASH_FROM_INSPECTION",
+      "allowedGroupNames": ["REPLACE_EXACT_ACTION1_GROUP_NAME"],
+      "maxEndpoints": 5,
+      "parameters": {}
+    }
+  ]
+}

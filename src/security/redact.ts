@@ -1,35 +1,31 @@
-const SECRET_PATTERNS = [
-  /Bearer\s+[A-Za-z0-9._~+/=-]+/gi,
-  /(authorization\s*[:=]\s*)[^\s,}]+/gi,
-  /(client_secret\s*[:=]\s*)[^\s,}]+/gi,
-  /(access_token\s*[:=]\s*)[^\s,}]+/gi,
-  /(refresh_token\s*[:=]\s*)[^\s,}]+/gi,
-];
+const credentialKey = /secret|token|authorization|password|api[_-]?key|credential/i;
+const secretPattern =
+  /(["']?(?:client[_-]?secret|access[_-]?token|refresh[_-]?token|authorization|password|api[_-]?key|credential)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,}]+)/gi;
 
 export function redactSecrets(value: unknown): string {
-  let text = typeof value === "string" ? value : JSON.stringify(value);
-  for (const pattern of SECRET_PATTERNS) {
-    text = text.replace(pattern, (match, prefix) =>
-      typeof prefix === "string" ? `${prefix}[REDACTED]` : "[REDACTED]",
-    );
-  }
-  return text;
+  const text = typeof value === "string" ? value : JSON.stringify(sanitizeObject(value));
+  return (text ?? "")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(secretPattern, "$1[REDACTED]");
 }
 
 export function sanitizeObject<T>(value: T): T {
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeObject(item)) as T;
+  const seen = new WeakSet<object>();
+  function visit(item: unknown): unknown {
+    if (typeof item === "string") return redactSecrets(item);
+    if (!item || typeof item !== "object") return item;
+    if (seen.has(item)) return "[Circular]";
+    seen.add(item);
+    const result = Array.isArray(item)
+      ? item.map(visit)
+      : Object.fromEntries(
+          Object.entries(item).map(([key, child]) => [
+            key,
+            credentialKey.test(key) ? "[REDACTED]" : visit(child),
+          ]),
+        );
+    seen.delete(item);
+    return result;
   }
-
-  if (value && typeof value === "object") {
-    const output: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value)) {
-      output[key] = /secret|token|authorization|password/i.test(key)
-        ? "[REDACTED]"
-        : sanitizeObject(item);
-    }
-    return output as T;
-  }
-
-  return value;
+  return visit(value) as T;
 }

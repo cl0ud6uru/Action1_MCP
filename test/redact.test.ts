@@ -20,3 +20,19 @@ describe("redaction", () => {
     });
   });
 });
+
+it("redacts JSON-shaped and nested credential values, including API keys", () => {
+  const text = redactSecrets(
+    '{"client_secret":"hidden-one","api_key":"hidden-two","password":"hidden-three"}',
+  );
+  expect(text).not.toContain("hidden-");
+  expect(sanitizeObject({ apiKey: "hidden-four", message: 'password="hidden-five"' })).toEqual({
+    apiKey: "[REDACTED]",
+    message: "password=[REDACTED]",
+  });
+});
+it("handles circular logger data without crashing", () => {
+  const circular: Record<string, unknown> = {};
+  circular.self = circular;
+  expect(redactSecrets(circular)).toContain("[Circular]");
+});

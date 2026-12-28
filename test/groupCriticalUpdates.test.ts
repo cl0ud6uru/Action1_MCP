@@ -9,12 +9,16 @@ import {
 } from "../src/services/groupCriticalUpdates.js";
 import type { AutomationRun, Endpoint, MissingUpdate } from "../src/types.js";
 
+// lastSeen must stay inside the 14-day stale window at test runtime — a
+// hardcoded date silently expires and flips classifyEndpoint to disconnected.
+const recentLastSeen = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+
 const endpoint: Endpoint = {
   id: "pc-1",
   name: "PC-001",
   status: "Connected",
-  lastSeen: "2026-05-22T12:00:00Z",
-  groups: ["Field Workstations"],
+  lastSeen: recentLastSeen,
+  groups: ["Demo Workstations"],
   missingCriticalUpdates: 2,
 };
 
@@ -29,8 +33,8 @@ const chrome: MissingUpdate = {
 
 describe("group critical update report helpers", () => {
   it("matches exact group names and sorts critical-missing endpoints", () => {
-    expect(endpointMatchesGroup(endpoint, "Field Workstations")).toBe(true);
-    expect(endpointMatchesGroup(endpoint, "FieldWorkstations")).toBe(false);
+    expect(endpointMatchesGroup(endpoint, "Demo Workstations")).toBe(true);
+    expect(endpointMatchesGroup(endpoint, "DemoWorkstations")).toBe(false);
 
     expect(
       criticalMissingEndpoints([
@@ -50,7 +54,7 @@ describe("group critical update report helpers", () => {
         targetEndpoints: ["PC-001"],
       },
       {
-        automationName: "Refresh Workstation Policy",
+        automationName: "gpupdate Demo Workstation",
         status: "Error",
         startedAt: "2026-05-22T11:00:00Z",
         targetEndpoints: ["PC-001"],

@@ -2,3 +2,6 @@ dist/
 node_modules/
 coverage/
 *-report.json
+.env.lan-runtime/
+execution-policy.json
+execution-state/

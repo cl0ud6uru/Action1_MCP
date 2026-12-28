@@ -7,6 +7,7 @@ export class Action1Error extends Error {
     message: string,
     public readonly retryable = false,
     public readonly status?: number,
+    public readonly retryAfterSeconds?: number,
   ) {
     super(redactSecrets(message));
     this.name = "Action1Error";

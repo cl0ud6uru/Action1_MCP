@@ -16,14 +16,8 @@ export const action1Paths = {
   reports: "/reports/all",
   reportData: (organizationId: string, reportId: string) =>
     `/reportdata/${encodeURIComponent(organizationId)}/${encodeURIComponent(reportId)}/data`,
+  automationInstances: (organizationId: string) =>
+    `/automations/instances/${encodeURIComponent(organizationId)}`,
   automationSchedules: (organizationId: string) =>
     `/automations/schedules/${encodeURIComponent(organizationId)}`,
 } as const;
-
-export const automationHistoryCandidatePaths = [
-  "/automations/instances/{organization_id}",
-  "/automations/history/{organization_id}",
-  "/automations/executions/{organization_id}",
-  "/automations/sessions/{organization_id}",
-  "/automation-history/{organization_id}",
-] as const;

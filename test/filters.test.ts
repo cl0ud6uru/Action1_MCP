@@ -36,21 +36,21 @@ describe("endpoint filtering helpers", () => {
 
   it("normalizes Action1 audit event fields", () => {
     const event = normalizeAuditEvent({
-      timestamp: "2026-05-18_01-52-53",
+      timestamp: "2026-05-18_10-15-00",
       event: "POST",
       description: "/automations/instances/org-1",
       details: { name: "Deploy Updates: VMware Tools" },
       object_name: "API",
       user_name: "user@example.test",
-      id: "2799990311",
+      id: "1000000001",
     });
 
     expect(event).toMatchObject({
-      timestamp: "2026-05-18_01-52-53",
+      timestamp: "2026-05-18_10-15-00",
       user: "user@example.test",
       event: "POST",
       objectName: "API",
-      objectId: "2799990311",
+      objectId: "1000000001",
     });
     expect(event.details).toContain("VMware Tools");
   });
@@ -58,7 +58,7 @@ describe("endpoint filtering helpers", () => {
   it("normalizes detailed missing update records", () => {
     const update = normalizeMissingUpdate(
       {
-        id: "VMware__VMware_tools_1632064377943_builtin",
+        id: "demo-tools-package",
         name: "VMware Tools",
         vendor: "VMware",
         classification: "Tools",
@@ -92,7 +92,7 @@ describe("endpoint filtering helpers", () => {
   });
 
   it("parses Action1 and relative date inputs", () => {
-    expect(parseDateInput("2026-05-18_01-52-53").toISOString()).toBe("2026-05-18T01:52:53.000Z");
+    expect(parseDateInput("2026-05-18_10-15-00").toISOString()).toBe("2026-05-18T10:15:00.000Z");
     expect(parseDateInput("last sunday", new Date("2026-05-22T12:00:00Z")).getDay()).toBe(0);
   });
 });

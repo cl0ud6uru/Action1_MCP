@@ -1,20 +1,28 @@
-import { action1Paths, automationHistoryCandidatePaths } from "./endpoints.js";
+import { z } from "zod";
+import {
+  pageOffset,
+  projectPage,
+  readPage,
+  readWindow,
+  safeSegment,
+  scoped,
+  verifyOrganization,
+  type ReadWindow,
+} from "./readPage.js";
+import { listAutomationHistory } from "./history.js";
+import { getCveExposure } from "./cveExposure.js";
+import { sanitizeObject } from "../security/redact.js";
+import { action1Paths } from "./endpoints.js";
 import type { Action1Client } from "./client.js";
+import { Action1Error } from "../errors.js";
 import {
   normalizeAuditEvent,
-  normalizeAutomationRun,
   normalizeEndpoint,
   normalizeMissingUpdate,
   normalizeOrganization,
 } from "../services/normalize.js";
 import { parseDateInput } from "../services/time.js";
-import type {
-  AuditTrailEvent,
-  AutomationRun,
-  Endpoint,
-  MissingUpdate,
-  Organization,
-} from "../types.js";
+import type { AuditTrailEvent, Endpoint, MissingUpdate, Organization } from "../types.js";
 
 export interface AuditSearchQuery {
   startedAfter: string;
@@ -26,10 +34,44 @@ export interface AuditSearchQuery {
   maxScan?: number | undefined;
 }
 
-export class Action1Api {
-  private workingAutomationPathTemplate?: string;
+interface EndpointCache {
+  inventory: ReadWindow<Endpoint>;
+  fetchedAt: number;
+}
 
-  constructor(private readonly client: Action1Client) {}
+const updateScope = scoped.extend({ endpoint_id: safeSegment.nullish() });
+function verifiedUpdate(raw: unknown, organizationId: string, endpointId?: string) {
+  const row = updateScope.parse(raw);
+  verifyOrganization(row, organizationId);
+  if (endpointId && row.endpoint_id && row.endpoint_id !== endpointId)
+    throw new Action1Error("ACTION1_API_ERROR", "Unexpected update scope");
+  const update = normalizeMissingUpdate(raw, organizationId);
+  if (!update.id || !update.name)
+    throw new Action1Error("ACTION1_API_ERROR", "Missing update identity");
+  const cves = update.securityCves;
+  return {
+    ...update,
+    securityCves: cves?.slice(0, 25),
+    securityCveCount: cves?.length ?? null,
+    cvesTruncated: (cves?.length ?? 0) > 25,
+  };
+}
+
+function verifiedEndpoint(raw: unknown, organizationId: string) {
+  verifyOrganization(scoped.parse(raw), organizationId);
+  const endpoint = normalizeEndpoint(raw);
+  if (!safeSegment.safeParse(endpoint.id).success) throw new Error("Invalid endpoint identity");
+  return sanitizeObject(endpoint);
+}
+
+export class Action1Api {
+  // Short-lived cache: listEndpoints fetches 5+ pages per call (~15s).
+  // Caching for 30s means back-to-back tool calls (list_groups + search, etc.)
+  // share one fetch instead of re-paginating each time.
+  private endpointCache = new Map<string, EndpointCache>();
+  private readonly endpointCacheTtlMs = 30_000;
+
+  constructor(readonly client: Action1Client) {}
 
   listOrganizations(): Promise<Organization[]> {
     return this.client
@@ -37,14 +79,74 @@ export class Action1Api {
       .then((items) => items.map(normalizeOrganization).filter((item) => item.id || item.name));
   }
 
-  listEndpoints(organizationId: string, limit = 500): Promise<Endpoint[]> {
-    return this.client
-      .getAllPages<unknown>(
-        action1Paths.managedEndpoints(organizationId),
-        { fields: "*", limit },
-        limit,
-      )
-      .then((items) => items.map(normalizeEndpoint).filter((item) => item.id || item.name));
+  getCveExposure(organizationId: string, cveId: string) {
+    return getCveExposure(this.client, organizationId, cveId);
+  }
+
+  async endpointInventory(organizationId: string, offset = 0, limit = 10000) {
+    const cacheKey = JSON.stringify([organizationId, limit]);
+    const cached = offset === 0 ? this.endpointCache.get(cacheKey) : undefined;
+    if (cached && Date.now() - cached.fetchedAt < this.endpointCacheTtlMs) return cached.inventory;
+    const inventory = await readWindow(
+      this.client,
+      action1Paths.managedEndpoints(organizationId),
+      { fields: "*" },
+      offset,
+      limit,
+      (raw) => verifiedEndpoint(raw, organizationId),
+      (endpoint) => endpoint.id,
+    );
+    if (offset === 0 && !inventory.issue) {
+      for (const [key, value] of this.endpointCache) {
+        if (Date.now() - value.fetchedAt >= this.endpointCacheTtlMs) this.endpointCache.delete(key);
+      }
+      if (this.endpointCache.size >= 16)
+        this.endpointCache.delete(this.endpointCache.keys().next().value!);
+      this.endpointCache.set(cacheKey, { inventory, fetchedAt: Date.now() });
+    }
+    return inventory;
+  }
+
+  async exactEndpoint(organizationId: string, endpointId: string) {
+    const path = action1Paths.managedEndpoint(organizationId, safeSegment.parse(endpointId));
+    const endpoint = verifiedEndpoint(await this.client.get(path, { fields: "*" }), organizationId);
+    if (endpoint.id !== endpointId) throw new Error("Action1 returned a different endpoint");
+    return endpoint;
+  }
+
+  async listEndpoints(organizationId: string, limit = 500): Promise<Endpoint[]> {
+    const inventory = await this.endpointInventory(organizationId, 0, limit);
+    if (inventory.issue) throw new Error(inventory.issue);
+    return inventory.items;
+  }
+
+  async installedSoftware(
+    organizationId: string,
+    endpointId: string,
+    offset: number,
+    limit: number,
+  ) {
+    const rows = await this.client.getAllPages<unknown>(
+      `installed-software/${encodeURIComponent(organizationId)}/data/${encodeURIComponent(endpointId)}`,
+      { from: offset, limit: limit + 1 },
+      limit + 1,
+      true,
+    );
+    const schema = z.object({
+      fields: z.object({
+        Name: z.string(),
+        Vendor: z.string().optional(),
+        Version: z.string().optional(),
+        "Update Status": z.string().optional(),
+      }),
+    });
+    return {
+      organizationId,
+      endpointId,
+      software: rows.slice(0, limit).map((row) => sanitizeObject(schema.parse(row).fields)),
+      offset,
+      hasMore: rows.length > limit,
+    };
   }
 
   getEndpointMissingUpdates(
@@ -58,11 +160,39 @@ export class Action1Api {
         { limit },
         limit,
       )
-      .then((items) =>
-        items
-          .map((item) => normalizeMissingUpdate(item, organizationId))
-          .filter((item) => item.id || item.name),
+      .then((items) => items.map((item) => verifiedUpdate(item, organizationId, endpointId)));
+  }
+
+  async updatePage(
+    organizationId: string,
+    limit: number,
+    cursor?: string,
+    endpointId?: string,
+    filters: { minSeverity?: string; approvalStatus?: string | undefined } = {},
+  ) {
+    const path = endpointId
+      ? action1Paths.endpointMissingUpdates(organizationId, endpointId)
+      : action1Paths.updates(organizationId);
+    const scope = [path, filters];
+    const offset = pageOffset(scope, cursor);
+    const page = await readPage(this.client, path, {}, offset, limit);
+    const { items, meta } = projectPage(page, offset, scope, (raw) =>
+      verifiedUpdate(raw, organizationId, endpointId),
+    );
+    const warnings = [];
+    if (meta.nextCursor)
+      warnings.push("More source rows remain. Use nextCursor even when a filtered page is empty.");
+    if (items.some((u) => u.cvesTruncated))
+      warnings.push(
+        "CVE lists are partial. Use action1_get_update_impact for repository evidence.",
       );
+    return {
+      updates: items,
+      ...meta,
+      sourceTotal: page.total,
+      complete: !offset && !meta.nextCursor,
+      warnings,
+    };
   }
 
   async searchAuditEvents(query: AuditSearchQuery, limit = 500): Promise<AuditTrailEvent[]> {
@@ -118,92 +248,11 @@ export class Action1Api {
     organizationId: string,
     query: Record<string, string | number | boolean>,
     limit = 100,
-  ): Promise<{ runs: AutomationRun[]; path?: string; warnings: string[] }> {
-    const warnings: string[] = [];
-
-    const candidateTemplates = this.workingAutomationPathTemplate
-      ? [
-          this.workingAutomationPathTemplate,
-          ...automationHistoryCandidatePaths.filter(
-            (t) => t !== this.workingAutomationPathTemplate,
-          ),
-        ]
-      : [...automationHistoryCandidatePaths];
-
-    for (const template of candidateTemplates) {
-      const path = template.replace("{organization_id}", encodeURIComponent(organizationId));
-      try {
-        const runs = await this.client
-          .getAllPages<unknown>(path, { ...query, limit }, limit)
-          .then((items) =>
-            items
-              .map(normalizeAutomationRun)
-              .filter((item) => item.startedAt)
-              .filter((item) => matchesAutomationFilter(item, query)),
-          );
-        this.workingAutomationPathTemplate = template;
-        return { runs, path, warnings };
-      } catch {
-        warnings.push(`Automation history path not confirmed: ${path}`);
-      }
-    }
-
-    return {
-      runs: [],
-      warnings: [
-        ...warnings,
-        "Automation history API path is discovery-gated and was not confirmed for this tenant.",
-      ],
-    };
-  }
-}
-
-function matchesAutomationFilter(
-  run: AutomationRun,
-  query: Record<string, string | number | boolean>,
-): boolean {
-  if (query.automationId && run.automationId !== String(query.automationId)) {
-    return false;
-  }
-  if (
-    query.automationName &&
-    !(run.automationName ?? "").toLowerCase().includes(String(query.automationName).toLowerCase())
+    cursor?: string,
+    filters = query,
   ) {
-    return false;
+    return listAutomationHistory(this.client, organizationId, query, limit, cursor, filters);
   }
-  if (
-    query.status &&
-    !(run.status ?? "").toLowerCase().includes(String(query.status).toLowerCase())
-  ) {
-    return false;
-  }
-  if (query.endpointName || query.endpointId) {
-    const needle = String(query.endpointName ?? query.endpointId).toLowerCase();
-    // FQDN-aware match: exact or first-component equality to handle "server1" vs
-    // "server1.domain.local" while preventing "server1" from matching "server10"
-    const matched = run.targetEndpoints.some((t) => {
-      const target = t.toLowerCase();
-      if (needle === target) return true;
-      const sn = (needle.split(".")[0] ?? "").toLowerCase();
-      return sn.length > 0 && sn === (target.split(".")[0] ?? "").toLowerCase();
-    });
-    if (!matched) {
-      return false;
-    }
-  }
-  if (
-    query.startedAfter &&
-    parseDateInput(run.startedAt) < parseDateInput(String(query.startedAfter))
-  ) {
-    return false;
-  }
-  if (
-    query.startedBefore &&
-    parseDateInput(run.startedAt) >= parseDateInput(String(query.startedBefore))
-  ) {
-    return false;
-  }
-  return true;
 }
 
 function extractAuditItems(payload: unknown): unknown[] {

@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "enabled": false,
+  "actions": [
+    {
+      "id": "deploy-reviewed-update",
+      "name": "Deploy a reviewed fixed update version",
+      "kind": "automation",
+      "sourceId": "REPLACE_UPDATE_AUTOMATION_ID",
+      "organizationId": "REPLACE_ORGANIZATION_ID",
+      "definitionHash": "REPLACE_WITH_64_CHARACTER_HASH_FROM_INSPECTION",
+      "allowedEndpointIds": ["REPLACE_TEST_ENDPOINT_ID"],
+      "maxEndpoints": 1,
+      "parameters": {}
+    }
+  ]
+}

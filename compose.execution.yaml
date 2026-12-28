@@ -1,0 +1,15 @@
+# Build first: docker build -t action1-mcp:latest .
+# Opt in: docker compose -f compose.yaml -f compose.execution.yaml up -d
+services:
+  action1-mcp:
+    environment:
+      ACTION1_EXECUTION_ENABLED: "true"
+      ACTION1_EXECUTION_POLICY: /app/execution-policy.json
+      ACTION1_EXECUTION_STATE_DIR: /app/execution-state
+      ACTION1_APPROVAL_USERNAME: "${ACTION1_APPROVAL_USERNAME:?Set the human approval username}"
+      ACTION1_APPROVAL_PASSWORD: "${ACTION1_APPROVAL_PASSWORD:?Set a distinct human approval password of at least 32 characters}"
+    volumes:
+      - ./execution-policy.json:/app/execution-policy.json:ro
+      - execution-state:/app/execution-state
+volumes:
+  execution-state:

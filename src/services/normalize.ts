@@ -1,3 +1,5 @@
+import { isIPv4 } from "node:net";
+import { normalizeReadVersion } from "../action1/compatibility.js";
 import type {
   AuditTrailEvent,
   AutomationRun,
@@ -11,19 +13,6 @@ function pickString(source: Record<string, unknown>, keys: string[]): string | u
     const value = source[key];
     if (typeof value === "string" && value.trim()) {
       return value;
-    }
-  }
-  return undefined;
-}
-
-function pickNumber(source: Record<string, unknown>, keys: string[]): number | undefined {
-  for (const key of keys) {
-    const value = source[key];
-    if (typeof value === "number") {
-      return value;
-    }
-    if (typeof value === "string" && value.trim() && !Number.isNaN(Number(value))) {
-      return Number(value);
     }
   }
   return undefined;
@@ -49,23 +38,31 @@ function stringifyDetails(value: unknown): string | undefined {
   return undefined;
 }
 
-function pickMissingUpdateCount(
+// Action1 nests severity counts as objects, e.g. missing_updates: {critical, other}
+// and vulnerabilities: {critical, other} (live-validated field shapes).
+function endpointCount(
   source: Record<string, unknown>,
+  keys: string[],
+  field: "missing_updates" | "vulnerabilities",
   key: "critical" | "other",
 ): number | undefined {
-  const missingUpdates = source.missing_updates;
-  if (!missingUpdates || typeof missingUpdates !== "object") {
-    return undefined;
+  const nested = source[field];
+  const candidates = keys.map((name) => source[name]);
+  if (nested && typeof nested === "object")
+    candidates.push((nested as Record<string, unknown>)[key]);
+  let count: number | undefined;
+  for (const candidate of candidates) {
+    if (candidate == null) continue;
+    if (
+      (typeof candidate !== "string" && typeof candidate !== "number") ||
+      !/^\d+$/.test(String(candidate)) ||
+      !Number.isSafeInteger(Number(candidate))
+    )
+      return undefined;
+    if (count !== undefined && count !== Number(candidate)) return undefined;
+    count = Number(candidate);
   }
-
-  const value = (missingUpdates as Record<string, unknown>)[key];
-  if (typeof value === "number") {
-    return value;
-  }
-  if (typeof value === "string" && value.trim() && !Number.isNaN(Number(value))) {
-    return Number(value);
-  }
-  return undefined;
+  return count;
 }
 
 function normalizeRebootRequired(source: Record<string, unknown>): boolean | undefined {
@@ -119,20 +116,42 @@ export function normalizeOrganization(raw: unknown): Organization {
 
 export function normalizeEndpoint(raw: unknown): Endpoint {
   const value = raw as Record<string, unknown>;
+  const address = pickString(value, ["address"])?.trim();
   return {
     id: pickString(value, ["id", "endpoint_id", "device_id"]) ?? "",
     name: pickString(value, ["name", "endpoint_name", "device_name", "hostname"]) ?? "",
     status: pickString(value, ["status", "connection_status"]),
+    ipAddress: address && isIPv4(address) && address !== "0.0.0.0" ? address : undefined,
     platform: pickString(value, ["platform"]),
     os: pickString(value, ["os", "OS", "operating_system"]),
     lastSeen: pickString(value, ["last_seen", "lastSeen", "last_checkin", "last_contact"]),
     user: pickString(value, ["user", "last_logged_on_user", "logged_on_user", "username"]),
-    missingCriticalUpdates:
-      pickNumber(value, ["missing_critical_updates", "missingCriticalUpdates"]) ??
-      pickMissingUpdateCount(value, "critical"),
-    missingOtherUpdates:
-      pickNumber(value, ["missing_other_updates", "missingOtherUpdates"]) ??
-      pickMissingUpdateCount(value, "other"),
+    missingCriticalUpdates: endpointCount(
+      value,
+      ["missing_critical_updates", "missingCriticalUpdates"],
+      "missing_updates",
+      "critical",
+    ),
+    missingOtherUpdates: endpointCount(
+      value,
+      ["missing_other_updates", "missingOtherUpdates"],
+      "missing_updates",
+      "other",
+    ),
+    criticalVulnerabilities: endpointCount(
+      value,
+      ["critical_vulnerabilities", "criticalVulnerabilities"],
+      "vulnerabilities",
+      "critical",
+    ),
+    otherVulnerabilities: endpointCount(
+      value,
+      ["other_vulnerabilities", "otherVulnerabilities"],
+      "vulnerabilities",
+      "other",
+    ),
+    updateStatus: pickString(value, ["update_status", "updateStatus"]),
+    vulnerabilityStatus: pickString(value, ["vulnerability_status", "vulnerabilityStatus"]),
     rebootRequired: normalizeRebootRequired(value),
     groups: normalizeGroups(value),
   };
@@ -153,9 +172,29 @@ export function normalizeAuditEvent(raw: unknown): AuditTrailEvent {
   };
 }
 
+export function parseSecurityCves(raw: unknown): string[] | undefined {
+  const values = typeof raw === "string" ? raw.split(",") : Array.isArray(raw) ? raw : undefined;
+  if (!values) return undefined;
+  const ids = new Set<string>();
+  for (const value of values) {
+    if (typeof value !== "string") return undefined;
+    const id = value.trim().toUpperCase();
+    if (!id) continue;
+    if (!/^CVE-\d{4}-\d{4,}$/.test(id) || id.length > 128) return undefined;
+    ids.add(id);
+  }
+  return [...ids];
+}
+
 export function normalizeMissingUpdate(raw: unknown, organizationId?: string): MissingUpdate {
   const value = raw as Record<string, unknown>;
-  const version = pickFirstObject(value, ["versions"]);
+  if (Array.isArray(value.versions) && value.versions.length > 1)
+    throw new Error("Ambiguous missing update version");
+  const version = normalizeReadVersion(
+    pickFirstObject(value, ["versions"]),
+    pickString(value, ["id"]),
+    organizationId,
+  );
   const scopedApprovals = version.scoped_approvals;
   const organizationApproval =
     Array.isArray(scopedApprovals) && organizationId
@@ -183,6 +222,8 @@ export function normalizeMissingUpdate(raw: unknown, organizationId?: string): M
     recommended: pickString(value, ["recommended"]),
     packageStatus: pickString(value, ["status"]),
     version: pickString(version, ["version"]),
+    versionId: pickString(version, ["id"]),
+    securityCves: parseSecurityCves(version.security_CVE ?? version.security_cves),
     securitySeverity: pickString(version, ["security_severity"]),
     approvalStatus: pickString(version, ["approval_status"]),
     organizationApprovalStatus: organizationApprovalValue,
@@ -195,7 +236,7 @@ export function normalizeMissingUpdate(raw: unknown, organizationId?: string): M
   };
 }
 
-export function normalizeAutomationRun(raw: unknown): AutomationRun {
+export function normalizeAutomationRun(raw: unknown, organizationId?: string): AutomationRun {
   const value = raw as Record<string, unknown>;
   const targets =
     value.targetEndpoints ??
@@ -204,6 +245,11 @@ export function normalizeAutomationRun(raw: unknown): AutomationRun {
     value.endpoint_names ??
     value.endpointIds ??
     [];
+  const targetDetails = Array.isArray(targets)
+    ? targets.map((target) =>
+        normalizeAutomationTarget(target, targets === value.endpointIds, organizationId),
+      )
+    : [];
   return {
     automationName: pickString(value, [
       "automationName",
@@ -222,25 +268,42 @@ export function normalizeAutomationRun(raw: unknown): AutomationRun {
     ]),
     status: pickString(value, ["status", "state"]),
     startedAt: pickString(value, ["startedAt", "started_at", "start_time", "created_at"]) ?? "",
-    finishedAt: pickString(value, ["finishedAt", "finished_at", "finish_time", "completed_at"]),
-    targetEndpoints: Array.isArray(targets) ? targets.map(normalizeAutomationTarget) : [],
-    raw,
+    finishedAt: pickString(value, [
+      "finishedAt",
+      "finished_at",
+      "finish_time",
+      "end_time",
+      "completed_at",
+    ]),
+    targetEndpoints: targetDetails.flatMap(({ id, name }) => name ?? id ?? []),
+    targetDetails,
   };
 }
 
-function normalizeAutomationTarget(raw: unknown): string {
-  if (typeof raw === "string") {
-    return raw;
+function normalizeAutomationTarget(raw: unknown, idOnly: boolean, organizationId?: string) {
+  const unknown = { id: null, name: null };
+  if (typeof raw === "string" && raw.trim())
+    return idOnly ? { id: raw, name: null } : { id: null, name: raw };
+  if (!raw || typeof raw !== "object") return unknown;
+  const value = raw as Record<string, unknown>;
+  if (organizationId) {
+    const outside = (id: unknown) =>
+      typeof id !== "string" || id.toLowerCase() !== organizationId.toLowerCase();
+    const scope = value.scope as Record<string, unknown> | undefined;
+    if (
+      (value.organization_id != null && outside(value.organization_id)) ||
+      (scope?.organization_id != null && outside(scope.organization_id)) ||
+      (value.organization_ids != null &&
+        (!Array.isArray(value.organization_ids) || value.organization_ids.some(outside)))
+    )
+      return unknown;
   }
-  if (typeof raw === "number" || typeof raw === "boolean") {
-    return String(raw);
-  }
-  if (raw && typeof raw === "object") {
-    const value = raw as Record<string, unknown>;
-    return (
-      pickString(value, ["name", "endpoint_name", "hostname", "id", "endpoint_id"]) ??
-      JSON.stringify(value)
-    );
-  }
-  return "";
+  // Group and wildcard targets are not evidence for any individual endpoint.
+  if (value.type != null && value.type !== "Endpoint") return unknown;
+  if (value.id != null && value.endpoint_id != null && value.id !== value.endpoint_id)
+    return unknown;
+  return {
+    id: pickString(value, ["endpoint_id", "id"]) ?? null,
+    name: pickString(value, ["name", "endpoint_name", "hostname"]) ?? null,
+  };
 }

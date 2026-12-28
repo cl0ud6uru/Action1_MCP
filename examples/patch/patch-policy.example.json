@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "enabled": false,
+  "globalUpdateExclusions": {
+    "excludeNames": ["*VMware*Tools*", "*PDF*XChange*"],
+    "excludePackageIds": []
+  },
+  "profiles": [
+    {
+      "id": "patch-all",
+      "name": "All updates",
+      "mode": "all",
+      "organizationId": "REPLACE_ORGANIZATION_ID",
+      "allowedGroupNames": ["REPLACE_EXACT_ACTION1_GROUP_NAME"],
+      "nativeActionId": "patch-native",
+      "chromeActionId": "patch-chrome",
+      "edgeActionId": "patch-edge",
+      "maxEndpoints": 5,
+      "executionWindowMinutes": 30,
+      "scriptsReviewedNoRebootOrExcludedProducts": false,
+      "browserProcessClosureApproved": false
+    },
+    {
+      "id": "patch-critical",
+      "name": "Critical updates",
+      "mode": "critical",
+      "organizationId": "REPLACE_ORGANIZATION_ID",
+      "allowedGroupNames": ["REPLACE_EXACT_ACTION1_GROUP_NAME"],
+      "nativeActionId": "patch-native",
+      "chromeActionId": "patch-chrome",
+      "edgeActionId": "patch-edge",
+      "maxEndpoints": 5,
+      "executionWindowMinutes": 30,
+      "scriptsReviewedNoRebootOrExcludedProducts": false,
+      "browserProcessClosureApproved": false
+    }
+  ],
+  "campaigns": {
+    "enabled": false,
+    "maxEndpoints": 100,
+    "windowMinutes": 720
+  }
+}
