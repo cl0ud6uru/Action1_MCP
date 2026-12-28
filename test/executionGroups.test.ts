@@ -58,6 +58,7 @@ describe("execution group authorization", () => {
         "endpoints/managed/org-1",
         { fields: "*", limit: 100 },
         2000,
+        true,
       );
     },
   );
@@ -99,7 +100,7 @@ describe("execution group authorization", () => {
     await expect(f.service.prepare(f.input, "mcp-client")).rejects.toThrow("Duplicate");
     f.inventory.splice(1);
     for (let i = 1; i < 2000; i++) f.inventory.push({ id: `endpoint-${i + 1}` });
-    await expect(f.service.prepare(f.input, "mcp-client")).rejects.toThrow("incomplete");
+    await expect(f.service.prepare(f.input, "mcp-client")).rejects.toThrow("truncated");
     expect(f.applyAutomation).not.toHaveBeenCalled();
   });
 
@@ -159,4 +160,18 @@ describe("execution group authorization", () => {
     await expect(f.service.prepare(f.input, "mcp-client")).rejects.toThrow("identity");
     expect(f.applyAutomation).not.toHaveBeenCalled();
   });
+});
+
+it.each([
+  { organization_id: "other" },
+  { scope: { organization_id: "other" } },
+  { endpoint_id: "other" },
+  { ok: false },
+])("blocks approval if updated inventory contradicts target scope %j", async (fields) => {
+  const f = await groupFixture();
+  const run = (await f.service.prepare(f.input, "mcp-client")) as { id: string };
+  Object.assign(f.inventory[0]!, fields);
+  await f.service.decide(run.id, true, "admin");
+  expect(f.service.get(run.id).state).toBe("blocked");
+  expect(f.applyAutomation).not.toHaveBeenCalled();
 });

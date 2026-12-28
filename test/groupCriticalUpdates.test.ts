@@ -142,7 +142,7 @@ describe("group critical update report helpers", () => {
           unrelatedFailedRuns: [],
         },
         {
-          endpoint: { ...endpoint, name: "PC-002" },
+          endpoint: { ...endpoint, id: "pc-2", name: "PC-002" },
           criticalUpdates: [chrome],
           statuses: ["needs_approval"],
           failedUpdateRuns: [],
@@ -156,6 +156,56 @@ describe("group critical update report helpers", () => {
         affectedEndpointCount: 2,
         affectedEndpoints: ["PC-001", "PC-002"],
       },
+    ]);
+  });
+
+  it("counts each endpoint once per package version and flags conflicting approvals", () => {
+    const approved = { ...chrome, organizationApprovalStatus: "Approved" };
+    const detail = {
+      endpoint,
+      criticalUpdates: [approved, approved, { ...approved, id: "other" }],
+      statuses: [],
+      failedUpdateRuns: [],
+      unrelatedFailedRuns: [],
+    };
+    expect(
+      aggregateCriticalUpdates([
+        detail,
+        { ...detail, criticalUpdates: [chrome] },
+        { ...detail, endpoint: { ...endpoint, id: "pc-2" }, criticalUpdates: [chrome] },
+      ]),
+    ).toMatchObject([
+      { id: "chrome", affectedEndpointCount: 2, approvalStatus: "Unknown" },
+      { id: "other", affectedEndpointCount: 1, approvalStatus: "Approved" },
+    ]);
+  });
+
+  it("uses the target ID before the hostname and never infers targets from the run title", () => {
+    const run: AutomationRun = {
+      automationName: "Deploy Updates to PC-001",
+      status: "Error",
+      startedAt: "2026-05-22T10:00:00Z",
+      targetEndpoints: ["PC-001.other.test"],
+    };
+    const pc = { ...endpoint, name: "PC-001.corp.test" };
+    expect(failedUpdateRunsForEndpoint(pc, [run])).toHaveLength(0);
+    expect(
+      failedUpdateRunsForEndpoint(endpoint, [
+        { ...run, targetDetails: [{ id: "other", name: "PC-001" }] },
+        { ...run, targetDetails: [{ id: null, name: null }] },
+      ]),
+    ).toHaveLength(0);
+    expect(
+      failedUpdateRunsForEndpoint(pc, [
+        { ...run, targetDetails: [{ id: pc.id, name: "Old name" }] },
+      ]),
+    ).toHaveLength(1);
+  });
+
+  it("withholds deployment recommendations when evidence is unavailable", () => {
+    expect(classifyEndpoint(endpoint, [], [], [], 14)).toEqual([]);
+    expect(classifyEndpoint({ ...endpoint, lastSeen: "N/A" }, [chrome], [], [], 14)).toEqual([
+      "needs_approval",
     ]);
   });
 });

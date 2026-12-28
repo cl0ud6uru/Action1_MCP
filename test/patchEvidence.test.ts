@@ -1,5 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { nativeFailureHint } from "../src/patch/evidence.js";
+import type { Action1Client } from "../src/action1/client.js";
+import { inventory, nativeFailureHint, summaryConflict } from "../src/patch/evidence.js";
+
+describe("patch inventory counts", () => {
+  it.each([true, ["1"], "1e0", { critical: 0.5, other: 0.5 }, { critical: 1, other: " " }])(
+    "rejects malformed summary %j despite a matching coerced total",
+    (value) => {
+      expect(summaryConflict(value, 1)).toBe(true);
+    },
+  );
+  it("accepts exact numeric and decimal string counts", () => {
+    expect(summaryConflict({ critical: "1", other: 2 }, 3)).toBe(false);
+    expect(summaryConflict("0", 0)).toBe(false);
+  });
+});
 
 describe("native patch failure guidance", () => {
   it("recommends checking applicability without echoing installer text", () => {
@@ -41,4 +55,17 @@ describe("native patch failure guidance", () => {
       nativeFailureHint(output, [{ exit_code: 1603 }, { exit_code: [2148468767] }]),
     ).toBeUndefined();
   });
+});
+
+it.each([
+  { organization_id: "elsewhere" },
+  { endpoint_id: "other" },
+  { versions: [{ version: "1", organization_id: "elsewhere" }] },
+  { versions: [{ version: "1", package_id: "other" }] },
+])("rejects mismatched patch evidence %j before selection", async (additional) => {
+  const item = { id: "pkg", name: "Package", versions: [{ version: "1" }], ...additional };
+  const client = { getAllPages: async () => [item] } as unknown as Action1Client;
+  await expect(inventory(client, "org", { id: "endpoint" }, Date.now())).rejects.toThrow(
+    /different organization|inventory identity/,
+  );
 });

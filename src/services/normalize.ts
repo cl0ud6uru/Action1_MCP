@@ -1,5 +1,7 @@
 import { isIPv4 } from "node:net";
+import { approvalEvidence, effectiveApproval } from "../action1/approval.js";
 import { normalizeReadVersion } from "../action1/compatibility.js";
+import { sanitizeObject } from "../security/redact.js";
 import type {
   AuditTrailEvent,
   AutomationRun,
@@ -33,7 +35,7 @@ function stringifyDetails(value: unknown): string | undefined {
     return value;
   }
   if (value && typeof value === "object") {
-    return JSON.stringify(value);
+    return JSON.stringify(sanitizeObject(value));
   }
   return undefined;
 }
@@ -78,6 +80,8 @@ function normalizeRebootRequired(source: Record<string, unknown>): boolean | und
 }
 
 function normalizeGroups(source: Record<string, unknown>): string[] | undefined {
+  // AD security groups can share a name with a native Action1 group.
+  // Only native membership is evidence for group reports.
   const groups = new Set<string>();
   const memberships = source.group_membership;
   if (Array.isArray(memberships)) {
@@ -89,15 +93,6 @@ function normalizeGroups(source: Record<string, unknown>): string[] | undefined 
         if (typeof name === "string") {
           groups.add(name);
         }
-      }
-    }
-  }
-
-  const adGroups = source.AD_security_groups;
-  if (Array.isArray(adGroups)) {
-    for (const item of adGroups) {
-      if (typeof item === "string") {
-        groups.add(item);
       }
     }
   }
@@ -168,7 +163,6 @@ export function normalizeAuditEvent(raw: unknown): AuditTrailEvent {
     details:
       stringifyDetails(value.details) ??
       pickString(value, ["message", "description", "object_url"]),
-    raw,
   };
 }
 
@@ -195,20 +189,14 @@ export function normalizeMissingUpdate(raw: unknown, organizationId?: string): M
     pickString(value, ["id"]),
     organizationId,
   );
-  const scopedApprovals = version.scoped_approvals;
-  const organizationApproval =
-    Array.isArray(scopedApprovals) && organizationId
-      ? scopedApprovals.find(
-          (approval) =>
-            approval &&
-            typeof approval === "object" &&
-            (approval as Record<string, unknown>).organization_id === organizationId,
-        )
-      : undefined;
-  const organizationApprovalValue =
-    organizationApproval && typeof organizationApproval === "object"
-      ? pickString(organizationApproval as Record<string, unknown>, ["status"])
-      : undefined;
+  // The summary and widget use this field before the package default.
+  // Ambiguous scope must never fall back to a global Approved status.
+  let organizationApprovalValue: string | undefined;
+  if (organizationId && version.scoped_approvals != null) {
+    const approval = approvalEvidence.safeParse(version);
+    organizationApprovalValue =
+      (approval.success && effectiveApproval(organizationId, approval.data)) || "Unknown";
+  }
 
   return {
     id: pickString(value, ["id"]) ?? "",
@@ -251,6 +239,9 @@ export function normalizeAutomationRun(raw: unknown, organizationId?: string): A
       )
     : [];
   return {
+    ...(typeof value.trigger === "string" && /^scheduled?$/i.test(value.trigger)
+      ? { trigger: "scheduled" as const }
+      : {}),
     automationName: pickString(value, [
       "automationName",
       "automation_name",

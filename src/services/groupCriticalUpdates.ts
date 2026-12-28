@@ -1,4 +1,5 @@
 import type { AutomationRun, Endpoint, MissingUpdate } from "../types.js";
+import { sameEndpointName } from "./endpointName.js";
 import { isStale } from "./time.js";
 
 export type EndpointReportStatus =
@@ -17,6 +18,8 @@ export interface EndpointUpdateDetail {
 }
 
 export interface CriticalUpdateAggregate {
+  id: string;
+  versionId?: string | undefined;
   name: string;
   version?: string | undefined;
   vendor?: string | undefined;
@@ -69,20 +72,28 @@ export function aggregateCriticalUpdates(
   details: EndpointUpdateDetail[],
 ): CriticalUpdateAggregate[] {
   const aggregates = new Map<string, CriticalUpdateAggregate>();
+  const seen = new Set<string>();
 
   for (const detail of details) {
     for (const update of detail.criticalUpdates) {
-      const key = [update.name, update.version, update.vendor].filter(Boolean).join("|");
+      const key = JSON.stringify([update.id, update.versionId, update.version]);
+      const approval = update.organizationApprovalStatus ?? update.approvalStatus;
       const existing =
         aggregates.get(key) ??
         ({
+          id: update.id,
+          versionId: update.versionId,
           name: update.name,
           version: update.version,
           vendor: update.vendor,
-          approvalStatus: update.organizationApprovalStatus ?? update.approvalStatus,
+          approvalStatus: approval,
           affectedEndpointCount: 0,
           affectedEndpoints: [],
         } satisfies CriticalUpdateAggregate);
+      if (existing.approvalStatus !== approval) existing.approvalStatus = "Unknown";
+      const occurrence = JSON.stringify([key, detail.endpoint.id]);
+      if (seen.has(occurrence)) continue;
+      seen.add(occurrence);
       existing.affectedEndpointCount += 1;
       existing.affectedEndpoints.push(detail.endpoint.name);
       aggregates.set(key, existing);
@@ -102,7 +113,8 @@ export function classifyEndpoint(
   staleDays: number,
 ): EndpointReportStatus[] {
   const statuses = new Set<EndpointReportStatus>();
-  if (isOffline(endpoint) || isStale(endpoint.lastSeen, staleDays)) {
+  const stale = isStale(endpoint.lastSeen, staleDays);
+  if (isOffline(endpoint) || stale) {
     statuses.add("disconnected");
   }
   if (failedUpdateRuns.length) {
@@ -119,7 +131,12 @@ export function classifyEndpoint(
   ) {
     statuses.add("needs_approval");
   }
-  if (!statuses.has("manual_troubleshooting_candidate") && !unrelatedFailedRuns.length) {
+  if (
+    stale === false &&
+    criticalUpdates.length &&
+    !statuses.has("manual_troubleshooting_candidate") &&
+    !unrelatedFailedRuns.length
+  ) {
     statuses.add("needs_normal_deployment");
   }
   return [...statuses];
@@ -159,36 +176,17 @@ function isIgnoredMaintenanceRun(run: AutomationRun): boolean {
   return /\bgpupdate\b/i.test(run.automationName ?? "");
 }
 
-function escapeRegex(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function shortHostname(value: string): string {
-  return (value.split(".")[0] ?? "").toLowerCase();
-}
-
-function endpointMatchesTarget(needle: string, target: string): boolean {
-  const n = needle.toLowerCase();
-  const t = target.toLowerCase();
-  if (n === t) return true;
-  // Handle FQDN vs short-name variants: "SERVER1" matches "SERVER1.domain.local"
-  const sn = shortHostname(n);
-  return sn.length > 0 && sn === shortHostname(t);
-}
-
 function runTargetsEndpoint(run: AutomationRun, endpoint: Endpoint): boolean {
-  const needles = [endpoint.id, endpoint.name].filter(Boolean).map((v) => v.toLowerCase());
-  // Match against targetEndpoints with FQDN-aware comparison to handle "SERVER1" vs
-  // "SERVER1.domain.local" while still preventing "SERVER1" from matching "SERVER10"
-  if (run.targetEndpoints.some((t) => needles.some((n) => endpointMatchesTarget(n, t)))) {
-    return true;
+  // Prefer paired identity evidence. A recycled hostname or a device mentioned in
+  // the automation title cannot override an explicit target ID.
+  if (run.targetDetails) {
+    return run.targetDetails.some(({ id, name }) =>
+      id ? id === endpoint.id : !!name && sameEndpointName(name, endpoint.name),
+    );
   }
-  // Word-boundary match in automation name/id for human-readable automation names
-  const nameHaystack = [run.automationName, run.automationId]
-    .filter(Boolean)
-    .join(" ")
-    .toLowerCase();
-  return needles.some((needle) => new RegExp(`\\b${escapeRegex(needle)}\\b`).test(nameHaystack));
+  return run.targetEndpoints.some(
+    (target) => target === endpoint.id || sameEndpointName(target, endpoint.name),
+  );
 }
 
 export function isOffline(endpoint: Endpoint): boolean {

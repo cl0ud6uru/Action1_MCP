@@ -16,7 +16,9 @@ export async function fixture(approvalMode: "human" | "agent" = "human") {
   const get = vi.fn(async (path: string) =>
     path.startsWith("scripts/")
       ? structuredClone(script)
-      : { id: "endpoint-1", name: "Test workstation" },
+      : path.startsWith("automations/instances/")
+        ? { id: "instance-1", name: "Run", status: "Running" }
+        : { id: "endpoint-1", name: "Test workstation" },
   );
   const applyAutomation = vi.fn(async () => ({ id: "instance-1" }));
   const client = {

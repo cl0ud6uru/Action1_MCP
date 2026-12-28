@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { Action1Client } from "../action1/client.js";
+import { scoped, verifyOrganization } from "../action1/readPage.js";
 import { identifier, fingerprint } from "../execution/policy.js";
 import { parseDateInput } from "../services/time.js";
 import {
@@ -51,6 +52,29 @@ export function time(value: unknown): number {
     return NaN;
   }
 }
+const endpointEvidence = scoped
+  .extend({
+    id: identifier,
+    endpoint_id: identifier.nullish(),
+    device_id: identifier.nullish(),
+    name: z.string().nullish(),
+    error: z.null().optional(),
+    ok: z.literal(true).optional(),
+    success: z.literal(true).optional(),
+  })
+  .passthrough();
+
+export function checkedEndpoint(raw: unknown, organizationId: string) {
+  const row = endpointEvidence.parse(raw);
+  verifyOrganization(row, organizationId);
+  if (
+    (row.endpoint_id && row.endpoint_id !== row.id) ||
+    (row.device_id && row.device_id !== row.id)
+  )
+    throw new Error("Conflicting endpoint inventory identity");
+  return row;
+}
+
 export async function groupInventory(
   client: Action1Client,
   org: string,
@@ -62,7 +86,7 @@ export async function groupInventory(
     true,
   );
   if (rows.length >= 2000) throw new Error("Endpoint inventory may be truncated");
-  const parsed = rows.map((r) => z.object({ id: identifier }).passthrough().parse(r));
+  const parsed = rows.map((r) => checkedEndpoint(r, org));
   if (new Set(parsed.map((r) => r.id)).size !== parsed.length)
     throw new Error("Duplicate endpoints");
   return parsed;
@@ -123,14 +147,28 @@ export async function inventory(
     // Ambiguous multi-version data must not select an arbitrary release.
     if (raw.versions.length !== 1) throw new Error("Ambiguous update version");
     const version = raw.versions[0]!;
-    if (!/^[A-Za-z0-9_.+-]+$/.test(version.version)) throw new Error("Unsupported package version");
+    verifyOrganization(scoped.parse(raw), org);
+    verifyOrganization(
+      scoped.parse(
+        version.organization_id === "all" ? { ...version, organization_id: null } : version,
+      ),
+      org,
+    );
+    if (
+      (raw.endpoint_id != null && raw.endpoint_id !== id) ||
+      (version.endpoint_id != null && version.endpoint_id !== id) ||
+      (version.package_id != null && version.package_id !== raw.id)
+    )
+      throw new Error("Conflicting update inventory identity");
+    if (
+      !/^[A-Za-z0-9_.+-]+$/.test(version.version) ||
+      (!nativeOnly && /^all$/i.test(version.version))
+    )
+      throw new Error("Unsupported package version");
     if (!nativeOnly && /^latest$/i.test(version.version) && raw.vendor !== "Windows Update")
       throw new Error("Unpinned application release");
-    let approval =
-      version.scoped_approvals?.find((a) => a.organization_id === org)?.status ??
-      version.approval_status ??
-      "Unknown";
-    if (nativeOnly && version.scoped_approvals?.length) {
+    let approval = version.approval_status ?? "Unknown";
+    if (version.scoped_approvals?.length) {
       const local = version.scoped_approvals.filter((a) => a.organization_id === org);
       const enterprise = version.scoped_approvals.filter(
         (a) => a.type === "Enterprise" && !a.organization_id,
@@ -146,7 +184,7 @@ export async function inventory(
       )
         throw new Error("Ambiguous catalog approval scope");
       const applicable = [local[0]?.status, enterprise[0]?.status, version.approval_status];
-      approval = applicable.includes("Declined")
+      approval = applicable.some((status) => status?.trim().toLowerCase() === "declined")
         ? "Declined"
         : (local[0]?.status ?? enterprise[0]?.status ?? version.approval_status ?? "Unknown");
     }
@@ -245,6 +283,15 @@ export function selectionFor(profile: PatchProfile, template?: MatchingUpdate): 
   };
 }
 
+export function effectiveSeverities(
+  profile: PatchProfile,
+  selection = profile.updateSelection,
+): SecuritySeverity[] | undefined {
+  const selected = selection?.includeSecuritySeverities;
+  if (profile.mode !== "critical") return selected;
+  return !selected || selected.includes("Critical") ? ["Critical"] : [];
+}
+
 export function exclusion(
   update: Update,
   profile: PatchProfile,
@@ -262,8 +309,6 @@ export function exclusion(
       return "Catalog state is declined or unknown";
     if (selection.requireCatalogApproval)
       return "Specified deployment has no documented atomic catalog approval condition";
-    if (profile.mode === "critical" && update.severity.toLowerCase() !== "critical")
-      return "Outside critical-only scope";
   }
   if (global.excludePackageIds.includes(update.id)) return "Globally excluded package";
   if (global.excludeNames.some((pattern) => wildcardMatch(update.name, pattern)))
@@ -271,9 +316,7 @@ export function exclusion(
   if (selection.excludePackageIds.includes(update.id)) return "Excluded package";
   if (selection.excludeNames.some((pattern) => wildcardMatch(update.name, pattern)))
     return "Excluded by name";
-  const selectedSeverities =
-    selection.includeSecuritySeverities ??
-    (profile.mode === "critical" ? (["Critical"] satisfies SecuritySeverity[]) : undefined);
+  const selectedSeverities = effectiveSeverities(profile, selection);
   if (
     selectedSeverities &&
     !selectedSeverities.some((severity) => severity.toLowerCase() === update.severity.toLowerCase())
@@ -373,7 +416,9 @@ export function summaryConflict(value: unknown, detailedCount: number): boolean 
   if (
     counts.some(
       (v) =>
-        v === undefined || v === null || v === "" || !Number.isFinite(Number(v)) || Number(v) < 0,
+        !(typeof v === "number" || (typeof v === "string" && /^\d+$/.test(v))) ||
+        !Number.isSafeInteger(Number(v)) ||
+        Number(v) < 0,
     )
   )
     return true;

@@ -36,7 +36,7 @@ import {
   unrelatedFailedRunsForEndpoint,
   updatesMeetingSeverity,
 } from "../services/groupCriticalUpdates.js";
-import { defaultLast24Hours, isoMinutesFrom } from "../services/time.js";
+import { defaultLast24Hours, isoMinutesFrom, parseDateInput } from "../services/time.js";
 import type { AuditTrailEvent, AutomationRun, Endpoint, MissingUpdate } from "../types.js";
 import type { Action1Api } from "../action1/api.js";
 import { asToolResult, fail, ok, readEvidence, readOnlyTool } from "./toolHelpers.js";
@@ -687,8 +687,8 @@ export function registerAction1Tools(
       maxScan: z.number().int().min(100).max(50000).default(10000),
     }),
     async (input) => {
-      const events = await api.searchAuditEvents(input, input.limit);
-      return ok({ events });
+      const { warnings, ...audit } = await api.scanAuditEvents(input, input.limit);
+      return ok(audit, [], warnings);
     },
   );
 
@@ -717,29 +717,44 @@ export function registerAction1Tools(
       const history = await api.listAutomationHistory(
         organizationId,
         { ...window, ...compact(input) },
-        input.limitCandidates,
+        500,
       );
+      // The history filters run locally. Cap candidates after filtering and scan
+      // the shared enterprise audit feed only once across all candidate windows.
+      const runs = history.runs.slice(0, input.limitCandidates);
+      const warnings = [...history.warnings];
+      if (runs.length < history.runs.length)
+        warnings.push("More runs matched than limitCandidates. Narrow the history filters.");
       const eventsByRun = new Map<string, AuditTrailEvent[]>();
-      for (const run of history.runs) {
-        const runKey = keyForRun(run);
-        const events = await api.searchAuditEvents(
+      if (runs.length) {
+        const starts = runs.map((run) => parseDateInput(run.startedAt).getTime());
+        const margin = 15 * 60_000;
+        const audit = await api.scanAuditEvents(
           {
-            startedAfter: isoMinutesFrom(run.startedAt, -15),
-            startedBefore: isoMinutesFrom(run.startedAt, 15),
-            search: [run.automationName, run.automationId, run.runId, ...run.targetEndpoints]
-              .filter(Boolean)
-              .join(" "),
+            organizationId,
+            startedAfter: new Date(Math.min(...starts) - margin).toISOString(),
+            startedBefore: new Date(Math.max(...starts) + margin).toISOString(),
             includeGetEvents: false,
             maxScan: 5000,
           },
-          100,
+          5000,
         );
-        eventsByRun.set(runKey, events);
+        warnings.push(...audit.warnings);
+        for (const [index, run] of runs.entries()) {
+          const start = starts[index]!;
+          eventsByRun.set(
+            keyForRun(run),
+            audit.events.filter((event) => {
+              const at = parseDateInput(event.timestamp).getTime();
+              return at >= start - margin && at < start + margin;
+            }),
+          );
+        }
       }
       return ok(
-        { query: input, matches: correlateAutomationRunners(history.runs, eventsByRun) },
+        { query: input, matches: correlateAutomationRunners(runs, eventsByRun) },
         [],
-        history.warnings,
+        warnings,
       );
     },
   );
@@ -980,37 +995,34 @@ export function registerAction1Tools(
       const queryLower = input.updateQuery.toLowerCase();
       const endpointInventoryMayBeTruncated = !coverage.complete;
       let missingUpdatesMayBeTruncated = false;
+      let failedEndpointLookups = 0;
       const results: Array<{ endpoint: Endpoint; matchingUpdates: MissingUpdate[] }> = [];
 
       const settled = await Promise.allSettled(
         scanEndpoints.map(async (endpoint) => {
-          try {
-            const rawUpdates = await api.getEndpointMissingUpdates(
-              organizationId,
-              endpoint.id,
-              input.missingUpdateLimitPerEndpoint,
-            );
-            const updates = updatesMeetingSeverity(rawUpdates, input.minSeverity);
-            return {
-              endpoint,
-              possiblyTruncated: rawUpdates.length >= input.missingUpdateLimitPerEndpoint,
-              matchingUpdates: updates.filter(
-                (u) =>
-                  u.name.toLowerCase().includes(queryLower) ||
-                  (u.vendor ?? "").toLowerCase().includes(queryLower),
-              ),
-            };
-          } catch (error) {
-            throw Object.assign(error instanceof Error ? error : new Error(String(error)), {
-              endpointName: endpoint.name,
-            });
-          }
+          const rawUpdates = await api.getEndpointMissingUpdates(
+            organizationId,
+            endpoint.id,
+            input.missingUpdateLimitPerEndpoint,
+          );
+          const updates = updatesMeetingSeverity(rawUpdates, input.minSeverity);
+          return {
+            endpoint,
+            possiblyTruncated: rawUpdates.length >= input.missingUpdateLimitPerEndpoint,
+            matchingUpdates: updates.filter(
+              (u) =>
+                u.name.toLowerCase().includes(queryLower) ||
+                (u.vendor ?? "").toLowerCase().includes(queryLower),
+            ),
+          };
         }),
       );
 
-      for (const outcome of settled) {
+      for (const [index, outcome] of settled.entries()) {
         if (outcome.status === "rejected") {
-          const name = (outcome.reason as { endpointName?: string }).endpointName ?? "unknown";
+          missingUpdatesMayBeTruncated = true;
+          failedEndpointLookups++;
+          const name = scanEndpoints[index]!.name;
           warnings.push(`Could not retrieve updates for ${name}: ${messageFor(outcome.reason)}`);
         } else {
           const { endpoint, matchingUpdates, possiblyTruncated } = outcome.value;
@@ -1039,7 +1051,8 @@ export function registerAction1Tools(
             pageSize: groupEndpoints.length,
             hasMore: input.offset + groupEndpoints.length < allGroupEndpoints.length,
             endpointsSkippedNoUpdates: groupEndpoints.length - scanEndpoints.length,
-            groupEndpointsScanned: scanEndpoints.length,
+            groupEndpointsScanned: scanEndpoints.length - failedEndpointLookups,
+            failedEndpointLookups,
             endpointsWithMatches: results.length,
             totalMatchingUpdateInstances: results.reduce(
               (acc, r) => acc + r.matchingUpdates.length,
@@ -1082,9 +1095,8 @@ export function registerAction1Tools(
       const filtered = updatesMeetingSeverity(rawUpdates, input.minSeverity).filter(
         (update) =>
           !input.approvalStatus ||
-          (update.organizationApprovalStatus ?? update.approvalStatus ?? "")
-            .toLowerCase()
-            .includes(input.approvalStatus.toLowerCase()),
+          (update.organizationApprovalStatus ?? update.approvalStatus ?? "").toLowerCase() ===
+            input.approvalStatus.toLowerCase(),
       );
       return ok(
         {
@@ -1166,7 +1178,7 @@ function registerTool<T extends z.ZodTypeAny>(
         durationMs: Date.now() - start,
         code: result.ok ? undefined : result.error.code,
       });
-      return asToolResult(result, structured);
+      return { ...asToolResult(result, structured), isError: true };
     }
   });
 }
@@ -1192,6 +1204,10 @@ function summarizeForModel(name: string, payload: unknown): unknown {
   if (envelope.ok !== true || !envelope.data || typeof envelope.data !== "object") return payload;
   const data = envelope.data as Record<string, unknown>;
   const base = { ok: true, evidence: envelope.evidence, warnings: envelope.warnings };
+  const continueSummary = {
+    instruction:
+      "Only 25 rows are shown. Repeat this page with responseMode='full' before following nextCursor.",
+  };
 
   if (
     [
@@ -1201,11 +1217,17 @@ function summarizeForModel(name: string, payload: unknown): unknown {
     ].includes(name)
   ) {
     const endpoints = Array.isArray(data.endpoints) ? data.endpoints : [];
+    const pagination = data.pagination as { offset: number };
     return {
       ...base,
       data: {
         organizationId: data.organizationId,
-        pagination: data.pagination,
+        // Text-only clients must be able to reach every row. The widget keeps
+        // the original pagination for its full page of structured records.
+        pagination:
+          endpoints.length > 25
+            ? { ...pagination, limit: 25, hasMore: true, nextOffset: pagination.offset + 25 }
+            : pagination,
         coverage: data.coverage,
         nextCursor: data.nextCursor,
         identifierUsage: data.identifierUsage,
@@ -1226,7 +1248,8 @@ function summarizeForModel(name: string, payload: unknown): unknown {
       data: {
         organizationId: data.organizationId,
         endpoint: compactEndpoint((data.endpoint ?? {}) as Record<string, unknown>),
-        complete: data.complete,
+        complete: updates.length > 25 ? false : data.complete,
+        nextAction: updates.length > 25 ? continueSummary : undefined,
         offset: data.offset,
         nextCursor: data.nextCursor,
         sourceTotal: data.sourceTotal,
@@ -1256,7 +1279,8 @@ function summarizeForModel(name: string, payload: unknown): unknown {
       data: {
         organizationId: data.organizationId,
         nextCursor: data.nextCursor,
-        complete: data.complete,
+        complete: runs.length > 25 ? false : data.complete,
+        nextAction: runs.length > 25 ? continueSummary : undefined,
         available: data.available,
         offset: data.offset,
         totalReturned: runs.length,
@@ -1371,5 +1395,5 @@ function compact<T extends Record<string, unknown>>(
 }
 
 function messageFor(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return error instanceof Action1Error ? error.code : "Invalid or unavailable evidence";
 }

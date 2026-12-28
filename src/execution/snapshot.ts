@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { Action1Client } from "../action1/client.js";
+import { scoped, verifyOrganization } from "../action1/readPage.js";
 import type { ApprovedAction } from "./policy.js";
 import { identifier, fingerprint } from "./policy.js";
 import { matchingUpdateSchema, packageIdentifier } from "../patch/policy.js";
@@ -128,6 +129,11 @@ export async function snapshot(
     ];
     return { definitionHash: fingerprint({ source, actions }), actions, sourceName: script.name };
   }
+  const rawSchedule = await client.get(
+    `automations/schedules/${encodeURIComponent(source.organizationId)}/${encodeURIComponent(source.sourceId)}`,
+  );
+  // Validate scope separately to preserve the hash of existing reviewed definitions.
+  verifyOrganization(scoped.parse(rawSchedule), source.organizationId);
   const schedule = z
     .object({
       id: identifier,
@@ -138,11 +144,7 @@ export async function snapshot(
       settings_timezone: z.string().optional(),
       retry_minutes: z.string(),
     })
-    .parse(
-      await client.get(
-        `automations/schedules/${encodeURIComponent(source.organizationId)}/${encodeURIComponent(source.sourceId)}`,
-      ),
-    );
+    .parse(rawSchedule);
   if (schedule.id !== source.sourceId) throw new Error("Automation identity mismatch");
   const actions: Record<string, unknown>[] = [];
   const dependencies: unknown[] = [];
@@ -203,7 +205,7 @@ export async function snapshot(
                   z
                     .string()
                     .min(1)
-                    .refine((v) => !/[ *]/.test(v) && v.toLowerCase() !== "latest"),
+                    .refine((v) => !/[\s*?]/.test(v) && !/^(latest|all)$/i.test(v)),
                 ),
               )
               .min(1)

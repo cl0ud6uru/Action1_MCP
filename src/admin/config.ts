@@ -25,6 +25,7 @@ import {
   nativeAuthorizationId,
   patchPolicySchema,
   readPatchPolicy,
+  wildcardMatch,
   type PatchPolicy,
 } from "../patch/policy.js";
 
@@ -116,6 +117,9 @@ function changedPaths(before: unknown, after: unknown, prefix = ""): string[] {
     .flatMap((key) => changedPaths(a[key], b[key], `${prefix}/${key}`));
 }
 
+export class ConfigurationConflict extends Error {}
+export class InvalidPolicyReference extends Error {}
+
 export function validateManagedConfiguration(
   executionPolicy: unknown,
   patchPolicy: unknown,
@@ -123,16 +127,17 @@ export function validateManagedConfiguration(
 ): Pick<ManagedConfiguration, "executionPolicy" | "patchPolicy" | "settings"> {
   const execution = policySchema.parse(executionPolicy);
   const patch = patchPolicySchema.parse(patchPolicy);
-  const inheritedNames = new Set(
-    patch.globalUpdateExclusions.excludeNames.map((value) =>
-      value.toLowerCase().replace(/[^a-z0-9]/g, ""),
-    ),
-  );
+  // A narrower global pattern must never erase a broader local exclusion.
+  // Only collapse equivalent legacy spellings covered by the global wildcard.
+  const product = (value: string) => value.toLowerCase().replace(/[\s*]/g, "");
   const inheritedPackageIds = new Set(patch.globalUpdateExclusions.excludePackageIds);
   for (const profile of patch.profiles) {
     if (!profile.updateSelection) continue;
     profile.updateSelection.excludeNames = profile.updateSelection.excludeNames.filter(
-      (value) => !inheritedNames.has(value.toLowerCase().replace(/[^a-z0-9]/g, "")),
+      (value) =>
+        !patch.globalUpdateExclusions.excludeNames.some(
+          (pattern) => product(pattern) === product(value) && wildcardMatch(value, pattern),
+        ),
     );
     profile.updateSelection.excludePackageIds = profile.updateSelection.excludePackageIds.filter(
       (value) => !inheritedPackageIds.has(value),
@@ -142,7 +147,7 @@ export function validateManagedConfiguration(
   const actions = new Map(execution.actions.map((action) => [action.id, action]));
   for (const profile of patch.profiles) {
     if (profile.updateSelection && actions.has(nativeAuthorizationId(profile)))
-      throw new Error(
+      throw new InvalidPolicyReference(
         `Patch profile ${profile.id} authorization ID collides with an approved action`,
       );
     for (const id of [
@@ -153,9 +158,14 @@ export function validateManagedConfiguration(
       profile.diagnosticActionId,
     ].filter((value): value is string => !!value)) {
       const action = actions.get(id);
-      if (!action) throw new Error(`Patch profile ${profile.id} references missing action ${id}`);
+      if (!action)
+        throw new InvalidPolicyReference(
+          `Patch profile ${profile.id} references missing action ${id}`,
+        );
       if (action.organizationId !== profile.organizationId)
-        throw new Error(`Patch profile ${profile.id} and action ${id} use different organizations`);
+        throw new InvalidPolicyReference(
+          `Patch profile ${profile.id} and action ${id} use different organizations`,
+        );
     }
     if (profile.rebootActionId) {
       const reboot = actions.get(profile.rebootActionId)!;
@@ -164,7 +174,7 @@ export function validateManagedConfiguration(
         reboot.maxEndpoints !== 1 ||
         Object.keys(reboot.parameters).length
       )
-        throw new Error(
+        throw new InvalidPolicyReference(
           `Patch profile ${profile.id} reboot action must be a parameter-free automation limited to one endpoint`,
         );
     }
@@ -275,11 +285,13 @@ export class AdminConfigStore {
     const path = join(this.revisionsDirectory, String(revision));
     const metadata = metadataSchema.parse(parseJson(join(path, "metadata.json")));
     if (metadata.revision !== revision) throw new Error("Admin revision metadata mismatch");
-    const parsed = validateManagedConfiguration(
-      parseJson(join(path, "execution-policy.json")),
-      parseJson(join(path, "patch-policy.json")),
-      parseJson(join(path, "settings.json")),
-    );
+    // Check the stored snapshot before newer schema defaults are applied.
+    const executionPolicy = parseJson(join(path, "execution-policy.json"));
+    const patchPolicy = parseJson(join(path, "patch-policy.json"));
+    const settings = parseJson(join(path, "settings.json"));
+    if (fingerprint({ executionPolicy, patchPolicy, settings }) !== metadata.fingerprint)
+      throw new Error("Admin revision fingerprint mismatch");
+    const parsed = validateManagedConfiguration(executionPolicy, patchPolicy, settings);
     return { ...parsed, revision, updatedAt: metadata.updatedAt, actor: metadata.actor };
   }
 
@@ -307,7 +319,7 @@ export class AdminConfigStore {
   ): ManagedConfiguration {
     const previous = existsSync(this.currentPointer) ? this.current() : undefined;
     if ((previous?.revision ?? 0) !== expectedRevision)
-      throw new Error("Configuration changed; refresh before saving");
+      throw new ConfigurationConflict("Configuration changed; refresh before saving");
     // A crash after installing a complete revision but before swapping CURRENT
     // leaves an immutable, unauthoritative audit record. Skip over it rather
     // than permanently blocking the next valid save.
@@ -318,8 +330,6 @@ export class AdminConfigStore {
     const revision = Math.max(expectedRevision, highestRevision) + 1;
     const destination = join(this.revisionsDirectory, String(revision));
     if (existsSync(destination)) throw new Error("Configuration revision already exists");
-    const temporary = join(this.revisionsDirectory, `.${revision}.${randomUUID()}.tmp`);
-    mkdirSync(temporary, { mode: 0o700 });
     const payload = {
       settings: value.settings,
       executionPolicy: value.executionPolicy,
@@ -333,38 +343,37 @@ export class AdminConfigStore {
           patchPolicy: previous.patchPolicy,
         }
       : undefined;
-    const metadata: RevisionSummary = {
+    const metadata = metadataSchema.parse({
       revision,
       updatedAt: new Date().toISOString(),
       actor,
       fingerprint: currentFingerprint,
-      ...(beforePayload ? { previousFingerprint: fingerprint(beforePayload) } : {}),
+      ...(previous
+        ? {
+            previousFingerprint: metadataSchema.parse(
+              parseJson(join(this.revisionsDirectory, String(previous.revision), "metadata.json")),
+            ).fingerprint,
+          }
+        : {}),
       changedPaths: beforePayload ? changedPaths(beforePayload, payload) : ["/"],
-    };
-    try {
-      writePrivate(join(temporary, "settings.json"), JSON.stringify(value.settings, null, 2));
-      writePrivate(
-        join(temporary, "execution-policy.json"),
-        JSON.stringify(value.executionPolicy, null, 2),
-      );
-      writePrivate(
-        join(temporary, "patch-policy.json"),
-        JSON.stringify(value.patchPolicy, null, 2),
-      );
-      writePrivate(join(temporary, "metadata.json"), JSON.stringify(metadata, null, 2));
-      syncDirectory(temporary);
-      renameSync(temporary, destination);
-      syncDirectory(this.revisionsDirectory);
-      const pointer = join(this.directory, `.CURRENT.${randomUUID()}.tmp`);
-      writePrivate(pointer, String(revision));
-      renameSync(pointer, this.currentPointer);
-      syncDirectory(this.directory);
-    } catch (error) {
-      if (existsSync(temporary)) {
-        // A temporary directory is never considered a revision and can be left for operator review.
-      }
-      throw error;
-    }
+    });
+    // Only stage a revision once its payload and audit metadata both validate.
+    const temporary = join(this.revisionsDirectory, `.${revision}.${randomUUID()}.tmp`);
+    mkdirSync(temporary, { mode: 0o700 });
+    writePrivate(join(temporary, "settings.json"), JSON.stringify(value.settings, null, 2));
+    writePrivate(
+      join(temporary, "execution-policy.json"),
+      JSON.stringify(value.executionPolicy, null, 2),
+    );
+    writePrivate(join(temporary, "patch-policy.json"), JSON.stringify(value.patchPolicy, null, 2));
+    writePrivate(join(temporary, "metadata.json"), JSON.stringify(metadata, null, 2));
+    syncDirectory(temporary);
+    renameSync(temporary, destination);
+    syncDirectory(this.revisionsDirectory);
+    const pointer = join(this.directory, `.CURRENT.${randomUUID()}.tmp`);
+    writePrivate(pointer, String(revision));
+    renameSync(pointer, this.currentPointer);
+    syncDirectory(this.directory);
     return this.readRevision(revision);
   }
 }

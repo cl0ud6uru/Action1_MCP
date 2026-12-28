@@ -7,7 +7,7 @@ export const identifier = z
   .min(1)
   .max(200)
   .regex(/^[A-Za-z0-9_.-]+$/)
-  .refine((v) => v !== "all" && v !== "." && v !== "..");
+  .refine((v) => v.toLowerCase() !== "all" && v !== "." && v !== "..");
 const parameterName = z
   .string()
   .regex(/^[A-Za-z][A-Za-z0-9_]{0,63}$/)

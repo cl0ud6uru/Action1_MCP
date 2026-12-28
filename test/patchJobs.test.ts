@@ -15,6 +15,8 @@ import {
   readPatchPolicy,
   patchPolicySchema,
   nativeAuthorization,
+  nativeAuthorizationId,
+  wildcardMatch,
 } from "../src/patch/policy.js";
 import { browserVerified, exclusion, selectionFor, versionAtLeast } from "../src/patch/evidence.js";
 
@@ -108,7 +110,11 @@ async function fixture(mode: "human" | "agent" = "agent") {
     if (path.startsWith("scripts/")) return structuredClone(scripts[path.split("/").at(-1)!]);
     if (path.startsWith("automations/schedules/")) return structuredClone(schedule);
     if (path.startsWith("automations/instances/"))
-      return { id: "remote", status: remoteStatus, end_time: new Date(now).toISOString() };
+      return {
+        id: path.split("/").at(-1),
+        status: remoteStatus,
+        end_time: new Date(now).toISOString(),
+      };
     return structuredClone(endpoint);
   });
   const getAllPages = vi.fn(async (path: string) => {
@@ -717,6 +723,45 @@ describe("patch jobs", () => {
     expect((await f.plan()).steps.map((s) => s.kind)).toEqual(["native", "edge"]);
     expect(f.apply).not.toHaveBeenCalled();
   });
+  it("intersects critical scope with explicit severity filters on mixed profiles", async () => {
+    const f = await fixture();
+    const profile = f.patchPolicy.profiles[1];
+    profile.mode = "critical";
+    profile.updateSelection!.includeSecuritySeverities = ["Critical", "Important"];
+    f.updates.push(
+      update("os-2", "Optional patch", "Important"),
+      update("c", "Google Chrome", "Important"),
+    );
+    const plan = await f.plan({ profileId: profile.id });
+    expect(plan.steps.map((step) => step.updates.map((u) => u.id))).toEqual([["os-1"]]);
+    expect(f.service.listSummary()).toMatchObject({
+      profiles: [{}, { includeSecuritySeverities: ["Critical"] }],
+    });
+    profile.updateSelection!.includeSecuritySeverities = ["Important"];
+    expect((await f.plan({ profileId: profile.id })).steps).toHaveLength(0);
+    expect(f.service.listSummary()).toMatchObject({
+      profiles: [{}, { includeSecuritySeverities: [] }],
+    });
+  });
+  it("rejects an unbounded version in mixed profile inventory", async () => {
+    const f = await fixture();
+    f.updates[0].versions[0].version = "ALL";
+    await expect(f.plan()).rejects.toThrow(/Unsupported package version/);
+  });
+  it("honors enterprise declines and rejects ambiguous approvals on mixed profiles", async () => {
+    const f = await fixture();
+    f.patchPolicy.profiles[1].updateSelection!.requireCatalogApproval = true;
+    const local = { type: "Organization", organization_id: "org", status: "Approved" };
+    const scoped = [local, { type: "Enterprise", status: "Declined" }];
+    Object.assign(f.updates[0].versions[0], { scoped_approvals: scoped });
+    const plan = await f.plan({ profileId: "owned" });
+    expect(plan.steps).toHaveLength(0);
+    expect(plan.excluded).toMatchObject([
+      { update: { approval: "Declined" }, reason: "Catalog approval required" },
+    ]);
+    scoped.push(local);
+    await expect(f.plan({ profileId: "owned" })).rejects.toThrow(/Ambiguous catalog approval/);
+  });
   it("identifies the profile script review blocker before fetching inventory", async () => {
     const f = await fixture();
     f.patchPolicy.profiles[0].scriptsReviewedNoRebootOrExcludedProducts = false;
@@ -981,6 +1026,32 @@ describe("patch jobs", () => {
     await expect(f.service.start(second.id, "user")).rejects.toThrow(/reserved/);
     await expect(f.service.start(job.id, "other")).rejects.toThrow();
   });
+  it.each([false, true])(
+    "recovers one durable plan across UUID casing and restart (campaign=%s)",
+    async (campaign) => {
+      const f = await fixture();
+      const requestId = "AAAAAAAA-AAAA-4AAA-8AAA-000000000013";
+      const plan = (id: string, profileId = "patch-all") =>
+        campaign
+          ? f.service.planCampaign(
+              { profileId, groupName: "Lab_PC's", allowReboots: false, requestId: id },
+              "user",
+            )
+          : f.plan({ profileId, requestId: id });
+      const { id } = (await plan(requestId)) as { id: string };
+      if (campaign)
+        await vi.waitFor(() =>
+          expect(f.service.campaignView(id, "user")).toMatchObject({ state: "planned" }),
+        );
+      f.restart();
+      const lower = requestId.toLowerCase();
+      await expect(plan(lower)).resolves.toMatchObject({ id });
+      expect(f.service.byRequestId(lower, "user")).toMatchObject({ id });
+      expect(() => f.service.byRequestId(lower, "other")).toThrow();
+      await expect(plan(lower, "owned")).rejects.toMatchObject({ code: "request_id_conflict" });
+      expect(f.jobs.all()).toHaveLength(1);
+    },
+  );
   it("never resubmits an uncertain request, including after restart and stop", async () => {
     const f = await fixture();
     f.apply.mockRejectedValue(new Error("lost response"));
@@ -1183,6 +1254,25 @@ describe("patch jobs", () => {
     expect((f.service.view(job.id, "user") as PatchJob).steps.map((s) => s.attempt)).toEqual([
       0, 1,
     ]);
+  });
+  it.each([
+    { endpoint_id: "pc-2", exit_code: 1618 },
+    { status: "Success", exit_code: 1618 },
+    { status: "Failed" },
+    null,
+  ])("withholds an MSI retry on conflicting or incomplete details %j", async (detail) => {
+    const f = await fixture();
+    f.setResult("Failed", "installer busy", 1618);
+    const pages = f.getAllPages.getMockImplementation()!;
+    f.getAllPages.mockImplementation(async (path) =>
+      path.endsWith("/details") ? [detail] : pages(path),
+    );
+    const job = await f.plan();
+    await f.service.start(job.id, "user");
+    await f.service.tick();
+    await f.service.tick();
+    expect(f.apply).toHaveBeenCalledTimes(1);
+    expect(f.jobs.all()[0].steps).toMatchObject([{ state: "failed", retryable: false }]);
   });
   it("does not treat output instructions or truncated details as retry authority", async () => {
     const f = await fixture();
@@ -1559,6 +1649,79 @@ describe("patch jobs", () => {
     );
     await expect(g.service.start((await g.plan()).id, "user")).rejects.toThrow(/overlaps/);
   });
+  it("requires complete standalone endpoint results before a patch start", async () => {
+    const f = await fixture();
+    await f.execution.execute(
+      { actionId: "chrome", endpointIds: ["pc-1"], requestId: randomUUID(), parameters: {} },
+      "user",
+    );
+    const pages = f.getAllPages.getMockImplementation()!;
+    f.getAllPages.mockImplementation(async (path) =>
+      path.endsWith("/endpoint-results") ? [] : pages(path),
+    );
+    const job = await f.plan();
+    await expect(f.service.start(job.id, "user")).rejects.toThrow(/overlaps/);
+    expect(f.service.summary(job.id, "user")).toMatchObject({ state: "blocked" });
+    f.getAllPages.mockImplementation(pages);
+    await expect(f.service.start((await f.plan()).id, "user")).resolves.toMatchObject({
+      state: "running",
+    });
+  });
+  it("revokes a pending human approval created while its patch job is stopping", async () => {
+    const f = await fixture("human");
+    const job = await f.plan();
+    await f.service.start(job.id, "user");
+    const save = f.runs.save;
+    vi.spyOn(f.runs, "save").mockImplementationOnce((run) => {
+      // Simulate a stop after action validation, before the durable approval is saved.
+      f.service.stop(job.id, "user");
+      save(run);
+    });
+    await f.service.tick();
+    expect(f.runs.all()).toMatchObject([{ state: "rejected" }]);
+    expect(f.service.summary(job.id, "user")).toMatchObject({
+      state: "stopped",
+      monitoring: false,
+      approvalRuns: [],
+    });
+    expect(f.apply).not.toHaveBeenCalled();
+  });
+  it("recovers a stop persisted before revoking human approvals", async () => {
+    const f = await fixture("human");
+    const job = await f.plan();
+    await f.service.start(job.id, "user");
+    await f.service.tick();
+    f.jobs.records.get(job.id)!.state = "stopped";
+    f.restart();
+    await f.service.tick();
+    expect(f.runs.all()).toMatchObject([{ state: "rejected" }]);
+    expect(f.service.summary(job.id, "user")).toMatchObject({
+      state: "stopped",
+      monitoring: false,
+      approvalRuns: [],
+    });
+    expect(f.apply).not.toHaveBeenCalled();
+  });
+  it("admits one action per worker tick and rotates between ready jobs", async () => {
+    const f = await fixture("human");
+    const rows = ["pc-1", "pc-2", "pc-3"].map((id) => ({ ...f.endpoint, id }));
+    const get = f.get.getMockImplementation()!;
+    const pages = f.getAllPages.getMockImplementation()!;
+    f.get.mockImplementation(
+      async (path) => rows.find((r) => path === "endpoints/managed/org/" + r.id) ?? get(path),
+    );
+    f.getAllPages.mockImplementation(async (path) =>
+      path === "endpoints/managed/org" ? rows : pages(path),
+    );
+    for (const endpointIds of [["pc-1", "pc-2"], ["pc-3"]])
+      await f.service.start((await f.plan({ endpointIds })).id, "user");
+    const expected: string[] = [];
+    for (const id of ["pc-1", "pc-3", "pc-2"]) {
+      await f.service.tick();
+      expected.push(id);
+      expect(f.runs.all().flatMap((run) => run.input.endpointIds)).toEqual(expected);
+    }
+  });
   it("rejects a non-reboot action assigned to the reboot role", async () => {
     const f = await fixture();
     f.patchPolicy.profiles[0].rebootActionId = "diagnostic";
@@ -1648,6 +1811,25 @@ describe("patch jobs", () => {
       "awaiting_fresh_inventory",
     );
   });
+  it("does not report an empty stale inventory as verified current", async () => {
+    const f = await fixture();
+    f.updates.length = 0;
+    f.advance();
+    const job = await f.plan();
+    await f.service.start(job.id, "user");
+    await f.service.tick();
+    expect(f.service.summary(job.id, "user")).toMatchObject({
+      state: "running",
+      targets: { counts: { awaiting_fresh_inventory: 1 } },
+    });
+    f.fresh();
+    await f.service.tick();
+    expect(f.service.summary(job.id, "user")).toMatchObject({
+      state: "completed",
+      targets: { counts: { verified_current: 1 } },
+    });
+    expect(f.apply).not.toHaveBeenCalled();
+  });
   it("verifies browser-only scope from installed versions and a precise live inventory delta without a scan timestamp", async () => {
     const f = await fixture();
     f.patchPolicy.profiles[0].mode = "critical";
@@ -1676,38 +1858,43 @@ describe("patch jobs", () => {
     expect(view.targets[0].note).toContain("installed browser versions");
     expect(f.apply).toHaveBeenCalledTimes(1);
   });
-  it.each(["unrelated-disappearance", "new-critical", "missing-version", "per-user"])(
-    "rejects unsafe browser inventory inference: %s",
-    async (scenario) => {
-      const f = await fixture();
-      f.patchPolicy.profiles[0].mode = "critical";
-      f.endpoint.update_status = "ERROR";
-      f.updates.splice(
-        0,
-        1,
-        update("c", "Google Chrome"),
-        update("other", "Other update", "Important"),
-      );
-      f.setResult(
-        "Success",
-        scenario === "missing-version"
-          ? "Success"
-          : "Installed Chrome version: 1.2.3\n" +
-              (scenario === "per-user" ? "WARNING: Per-user Chrome installs found." : ""),
-      );
-      const job = await f.plan();
-      await f.service.start(job.id, "user");
-      await f.service.tick();
-      f.advance();
-      f.updates.shift();
-      if (scenario === "unrelated-disappearance") f.updates.length = 0;
-      if (scenario === "new-critical") f.updates.push(update("new", "New critical update"));
-      await f.service.tick();
-      expect((f.service.view(job.id, "user") as PatchJob).targets[0].state).toBe(
-        "awaiting_fresh_inventory",
-      );
-    },
-  );
+  it.each([
+    "unrelated-disappearance",
+    "stale-success",
+    "new-critical",
+    "missing-version",
+    "per-user",
+  ])("rejects unsafe browser inventory inference: %s", async (scenario) => {
+    const f = await fixture();
+    f.patchPolicy.profiles[0].mode = "critical";
+    f.endpoint.update_status = scenario === "stale-success" ? "SUCCESS" : "ERROR";
+    f.updates.splice(
+      0,
+      1,
+      update("c", "Google Chrome"),
+      update("other", "Other update", "Important"),
+    );
+    f.setResult(
+      "Success",
+      scenario === "missing-version"
+        ? "Success"
+        : "Installed Chrome version: 1.2.3\n" +
+            (scenario === "per-user" ? "WARNING: Per-user Chrome installs found." : ""),
+    );
+    const job = await f.plan();
+    await f.service.start(job.id, "user");
+    f.advance();
+    await f.service.tick();
+    f.advance();
+    f.updates.shift();
+    if (scenario === "unrelated-disappearance" || scenario === "stale-success")
+      f.updates.length = 0;
+    if (scenario === "new-critical") f.updates.push(update("new", "New critical update"));
+    await f.service.tick();
+    expect((f.service.view(job.id, "user") as PatchJob).targets[0].state).toBe(
+      "awaiting_fresh_inventory",
+    );
+  });
 });
 
 describe("durable campaigns", () => {
@@ -2447,6 +2634,44 @@ describe("campaign reboot evidence", () => {
     });
     await expect(execute()).resolves.toMatchObject({ state: "submitted" });
   });
+  it("blocks patch start while a standalone reboot awaits reconnect evidence", async () => {
+    const f = await rebootFixture();
+    f.endpoint.reboot_required = "Yes";
+    const run = (await f.execution.execute(
+      { actionId: "reboot", endpointIds: ["pc-1"], parameters: {}, requestId: randomUUID() },
+      "user",
+    )) as { id: string };
+    await f.execution.status(run.id, "user");
+    f.endpoint.reboot_required = "No";
+    f.restart();
+    await expect(f.service.start((await f.plan()).id, "user")).rejects.toThrow(/overlaps/);
+    Object.assign(f.endpoint, { last_seen: "2026-09-11T20:01:00Z" });
+    await expect(f.service.start((await f.plan()).id, "user")).resolves.toMatchObject({
+      state: "running",
+    });
+  });
+  it("retains the reboot reservation if a campaign stops while awaiting reconnect", async () => {
+    const f = await rebootFixture();
+    f.endpoint.reboot_required = "Yes";
+    const id = await plannedCampaign(f, true);
+    await f.service.startCampaign(id, "user");
+    await f.service.tick();
+    await f.service.tick();
+    f.service.stopCampaign(id, "user");
+    f.restart();
+    f.endpoint.reboot_required = "No";
+    const next = await f.plan();
+    await expect(f.service.start(next.id, "user")).rejects.toThrow(/reserved/);
+    await expect(
+      f.execution.execute(
+        { actionId: "chrome", endpointIds: ["pc-1"], parameters: {}, requestId: randomUUID() },
+        "user",
+      ),
+    ).rejects.toThrow(/reserved/);
+    Object.assign(f.endpoint, { last_seen: "2026-09-11T20:01:00Z" });
+    await f.execution.reconcile();
+    await expect(f.service.start(next.id, "user")).resolves.toMatchObject({ state: "running" });
+  });
   it("allows three independently tracked reboot targets and rejects a fourth", async () => {
     const f = await rebootFixture();
     const execute = (id: string) => {
@@ -2697,6 +2922,28 @@ describe("profile-owned update selection", () => {
     // Neither, or both, is ambiguous about where the rules come from.
     expect(() => parse({})).toThrow();
     expect(() => parse({ updateSelection: selection, nativeActionId: "native" })).toThrow();
+  });
+
+  it("validates the complete native authorization ID before accepting a policy", () => {
+    const id = "a".repeat(200 - nativeAuthorizationId({ id: "" }).length);
+    const parse = (profile: object) =>
+      patchPolicySchema.parse({
+        version: 1,
+        profiles: [{ ...baseProfile, ...profile }],
+      });
+    expect(() => parse({ id, updateSelection: selection })).not.toThrow();
+    expect(() => parse({ id: id + "x", updateSelection: selection })).toThrow(
+      /native authorization ID/,
+    );
+    expect(() => parse({ id: "a".repeat(200), nativeActionId: "native" })).not.toThrow();
+  });
+
+  it("matches anchored name exclusions with literal punctuation and repeated wildcards", () => {
+    expect(wildcardMatch("Foo (x64) [1.2]", "f**(x64)*[1.2]")).toBe(true);
+    expect(wildcardMatch("Foo (x64) [1x2]", "f**(x64)*[1.2]")).toBe(false);
+    expect(wildcardMatch("foo", "foo*o")).toBe(false);
+    expect(wildcardMatch("foobar", "foo")).toBe(false);
+    expect(wildcardMatch("a".repeat(1000), "*a".repeat(90) + "*b*")).toBe(false);
   });
 
   it("synthesises a source-less authorization bounded by the profile", () => {

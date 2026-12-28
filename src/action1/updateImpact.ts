@@ -5,6 +5,7 @@ import { sanitizeObject } from "../security/redact.js";
 import { normalizeEndpoint, parseSecurityCves } from "../services/normalize.js";
 import type { Endpoint } from "../types.js";
 import type { Action1Client } from "./client.js";
+import { approvalEvidence, effectiveApproval } from "./approval.js";
 import { normalizeReadVersion } from "./compatibility.js";
 import {
   pageCursor,
@@ -19,7 +20,6 @@ import {
 export const updateId = packageIdentifier.refine((id) => !/[\\/%#\p{Cc}\p{Cs}]/u.test(id));
 const text = z.string().max(512);
 const identity = scoped.extend({ id: safeSegment, name: text.min(1) });
-const approval = z.enum(["Approved", "Declined", "New"]);
 const versionSchema = scoped.extend({
   id: updateId,
   // Enterprise package versions can be shared. The request always uses a concrete org.
@@ -32,17 +32,7 @@ const versionSchema = scoped.extend({
   update_sla_deadline: text.nullish(),
   update_sla_status: text.nullish(),
   minimum_required_agent_version: text.nullish(),
-  approval_status: text.nullish(),
-  scoped_approvals: z
-    .array(
-      z.object({
-        type: z.enum(["Organization", "Enterprise"]).optional(),
-        organization_id: safeSegment.nullish(),
-        status: text.nullish(),
-      }),
-    )
-    .max(1000)
-    .nullish(),
+  ...approvalEvidence.shape,
   security_CVE: z.union([z.string().max(500_000), z.array(text).max(10_000)]).nullish(),
   security_cves: z.union([z.string().max(500_000), z.array(text).max(10_000)]).nullish(),
 });
@@ -236,23 +226,6 @@ export async function affectedPage(
     return { id: row.id, name: row.name, installedVersion: row.installed_version ?? null };
   });
   return { endpoints, nextOffset: page.nextOffset, total: page.total };
-}
-
-/** An ambiguous approval is unknown. An explicit decline takes precedence. */
-function effectiveApproval(organizationId: string, version: z.infer<typeof versionSchema>) {
-  const scopes = version.scoped_approvals ?? [];
-  const local = scopes.filter((a) => a.organization_id === organizationId);
-  const global = scopes.filter((a) => a.type === "Enterprise");
-  if (
-    local.length > 1 ||
-    global.length > 1 ||
-    scopes.some((a) => (a.type === "Enterprise" ? !!a.organization_id : !a.organization_id))
-  )
-    return null;
-  const raw = local[0] ?? global[0];
-  if ([local[0]?.status, global[0]?.status, version.approval_status].includes("Declined"))
-    return "Declined";
-  return approval.safeParse(raw ? raw.status : version.approval_status).data ?? null;
 }
 
 export function versionEvidence(organizationId: string, packageId: string, raw: unknown) {

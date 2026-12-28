@@ -1,4 +1,4 @@
-import { redactSecrets, sanitizeObject } from "./security/redact.js";
+import { redactSecrets } from "./security/redact.js";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -37,7 +37,7 @@ export class Logger {
       level,
       time: new Date().toISOString(),
       message,
-      ...(data === undefined ? {} : { data: sanitizeObject(data) }),
+      ...(data === undefined ? {} : { data }),
     };
     process.stderr.write(`${redactSecrets(line)}\n`);
   }

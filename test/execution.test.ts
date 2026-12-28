@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { ExecutionService } from "../src/execution/service.js";
 import { RunStore } from "../src/execution/store.js";
 import { fixture } from "./executionFixtures.js";
+import { policySchema } from "../src/execution/policy.js";
+import { snapshot } from "../src/execution/snapshot.js";
 
 describe("approved execution", () => {
   it("prepares without dispatching, deduplicates retries, and submits exactly once after human approval", async () => {
@@ -149,8 +151,14 @@ describe("approved execution", () => {
         store.close();
       }
       const reopened = new RunStore(dir);
-      expect(reopened.all()).toHaveLength(1);
-      reopened.close();
+      try {
+        expect(reopened.all()).toHaveLength(1);
+        store.close();
+        expect(() => store.save(reopened.all()[0]!)).toThrow("closed");
+        expect(() => new RunStore(dir)).toThrow();
+      } finally {
+        reopened.close();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -184,7 +192,9 @@ it("returns redacted script output only for endpoints belonging to the approved 
   const f = await fixture();
   const view = (await f.service.prepare(f.input, "mcp-client")) as { id: string };
   await f.service.decide(view.id, true, "admin");
-  vi.mocked(f.client.getAllPages).mockResolvedValue([{ output: 'password="do-not-expose"' }]);
+  vi.mocked(f.client.getAllPages)
+    .mockResolvedValueOnce([{ id: "endpoint-1", status: "Success" }])
+    .mockResolvedValue([{ output: 'password="do-not-expose"' }]);
   const result = await f.service.status(view.id, "mcp-client", "endpoint-1");
   expect(JSON.stringify(result)).toContain("resultDetails");
   expect(JSON.stringify(result)).not.toContain("do-not-expose");
@@ -195,4 +205,150 @@ it("returns redacted script output only for endpoints belonging to the approved 
     false,
   );
   await expect(f.service.status(view.id, "mcp-client", "outside")).rejects.toThrow("outside");
+});
+
+it.each(["ALL", "All", "aLl"])(
+  "rejects the non-specific scope %s in an execution policy",
+  async (id) => {
+    const f = await fixture();
+    f.policy.actions[0]!.allowedEndpointIds = [id];
+    expect(policySchema.safeParse(f.policy).success).toBe(false);
+  },
+);
+
+it.each(["instance", "endpoint", "organization", "status"])(
+  "does not settle execution from conflicting %s evidence",
+  async (change) => {
+    const f = await fixture("agent");
+    const { id } = (await f.service.execute(f.input, "user")) as { id: string };
+    f.get.mockResolvedValue({
+      id: change === "instance" ? "instance-2" : "instance-1",
+      status: "Success",
+      end_time: "2026-09-10T10:00:00Z",
+    } as never);
+    vi.mocked(f.client.getAllPages).mockResolvedValue([
+      {
+        id: "endpoint-1",
+        endpoint_id: change === "endpoint" ? "endpoint-2" : "endpoint-1",
+        organization_id: change === "organization" ? "elsewhere" : "org-1",
+        status: change === "status" ? ["Success"] : "Success",
+      },
+    ]);
+    await expect(f.service.status(id, "user")).rejects.toMatchObject({
+      code: "inventory_incomplete",
+    });
+    expect(f.service.get(id).state).toBe("submitted");
+    expect(f.service.get(id).terminalResult).toBeUndefined();
+  },
+);
+
+it.each(["?", "1.2.?", "all", "ALL", "1.2.3\t"])(
+  "rejects non-specific or ambiguous package versions %j in a fixed deployment",
+  async (version) => {
+    const f = await fixture();
+    f.get.mockResolvedValue({
+      id: "schedule-1",
+      name: "Deploy",
+      settings: "DISABLED",
+      retry_minutes: "30",
+      endpoints: [],
+      actions: [
+        {
+          name: "Deploy",
+          template_id: "deploy_update",
+          params: {
+            scope: "Specified",
+            packages: [{ app: version }],
+            reboot_options: { auto_reboot: "no" },
+          },
+        },
+      ],
+    });
+    await expect(
+      snapshot(f.client, {
+        kind: "automation",
+        sourceId: "schedule-1",
+        organizationId: "org-1",
+      }),
+    ).rejects.toThrow();
+  },
+);
+
+it("deduplicates UUID case variants across restarts without changing the original request hash", async () => {
+  const f = await fixture("agent");
+  const { id } = (await f.service.execute(
+    { ...f.input, requestId: f.input.requestId.toUpperCase() },
+    "user",
+  )) as { id: string };
+  const resumed = new ExecutionService(
+    f.client,
+    () => f.policy,
+    f.store,
+    f.service.publicUrl,
+    Date.now,
+    "agent",
+  );
+  expect(await resumed.execute(f.input, "user")).toMatchObject({ id });
+  expect(resumed.summaryByRequestId(f.input.requestId, "user")).toMatchObject({ id });
+  await expect(resumed.execute({ ...f.input, parameters: {} }, "user")).rejects.toThrow(
+    "Request ID",
+  );
+  expect(f.applyAutomation).toHaveBeenCalledTimes(1);
+});
+
+it.each(["organization", "target", "script", "deadline", "window"])(
+  "requires the persisted %s to match the reviewed run after restart",
+  async (change) => {
+    const f = await fixture();
+    const { id } = (await f.service.prepare(f.input, "user")) as { id: string };
+    const saved = f.records.get(id)!;
+    if (change === "organization") saved.organizationId = "org-2";
+    if (change === "target") saved.payload.endpoints[0]!.id = "endpoint-2";
+    if (change === "script")
+      (saved.payload.actions[0]!.params as Record<string, unknown>).run_script_text = "Changed";
+    if (change === "deadline") saved.expiresAt = "invalid";
+    if (change === "window") saved.payload.retry_minutes = "60";
+    const resumed = new ExecutionService(f.client, () => f.policy, f.store, f.service.publicUrl);
+    await resumed.decide(id, true, "admin");
+    expect(resumed.get(id).state).toBe("blocked");
+    expect(f.applyAutomation).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["human", "agent"] as const)(
+  "waits for in-flight %s dispatch before closing the journal",
+  async (mode) => {
+    const f = await fixture(mode);
+    const started = Promise.withResolvers<void>();
+    const accepted = Promise.withResolvers<{ id: string }>();
+    f.applyAutomation.mockImplementation(async () => {
+      started.resolve();
+      return accepted.promise;
+    });
+    const request =
+      mode === "agent"
+        ? f.service.execute(f.input, "user")
+        : f.service.decide(
+            ((await f.service.prepare(f.input, "user")) as { id: string }).id,
+            true,
+            "admin",
+          );
+    await started.promise;
+    const shutdown = f.service.close().then(() => f.store.all()[0]!.state);
+    await Promise.resolve();
+    accepted.resolve({ id: "instance-1" });
+    await request;
+    expect(await shutdown).toBe("submitted");
+  },
+);
+
+it("withholds detailed output that identifies a different endpoint", async () => {
+  const f = await fixture("agent");
+  const { id } = (await f.service.execute(f.input, "user")) as { id: string };
+  vi.mocked(f.client.getAllPages)
+    .mockResolvedValueOnce([{ id: "endpoint-1", status: "Success" }])
+    .mockResolvedValueOnce([{ endpoint_id: "endpoint-2", output: "wrong endpoint" }]);
+  const status = await f.service.status(id, "user", "endpoint-1");
+  expect(status).toMatchObject({ resultDetails: [], detailsMayBeTruncated: true });
+  expect(JSON.stringify(status)).not.toContain("wrong endpoint");
 });

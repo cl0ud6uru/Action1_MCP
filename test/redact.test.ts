@@ -36,3 +36,14 @@ it("handles circular logger data without crashing", () => {
   circular.self = circular;
   expect(redactSecrets(circular)).toContain("[Circular]");
 });
+
+it("keeps nested logs parseable while redacting headers, standalone credentials and token assignments", () => {
+  const line = redactSecrets({
+    message: "Authorization: Basic ZmFrZTpmYWtl token=token-value secret=secret-value",
+    nested: { password: "private", duration: 12n, value: 'api-key="two words"' },
+  });
+  expect(line).not.toMatch(/ZmFrZ|token-value|secret-value|private|two words/);
+  expect(JSON.parse(line)).toMatchObject({
+    nested: { password: "[REDACTED]", duration: "12", value: "api-key=[REDACTED]" },
+  });
+});

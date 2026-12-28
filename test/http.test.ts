@@ -49,6 +49,28 @@ async function setup(execution = true, mode: "human" | "agent" = "human") {
 }
 
 describe("HTTP security and human approvals", () => {
+  it("boots with the blank optional credentials from Compose, but requires them on enablement", () => {
+    const env = {
+      MCP_BEARER_TOKEN: "m".repeat(40),
+      ACTION1_ADMIN_ENABLED: "false",
+      ACTION1_ADMIN_USERNAME: "",
+      ACTION1_ADMIN_PASSWORD: "",
+      ACTION1_ADMIN_CONFIG_DIR: "/app/admin-config",
+      ACTION1_APPROVAL_USERNAME: "",
+      ACTION1_APPROVAL_PASSWORD: "",
+    };
+    expect(httpSchema.parse(env).ACTION1_ADMIN_PASSWORD).toBeUndefined();
+    expect(httpSchema.safeParse({ ...env, MCP_PUBLIC_URL: "invalid" }).success).toBe(false);
+    expect(httpSchema.safeParse({ ...env, ACTION1_ADMIN_ENABLED: "true" }).success).toBe(false);
+    expect(
+      httpSchema.safeParse({
+        ...env,
+        ACTION1_EXECUTION_ENABLED: "true",
+        ACTION1_EXECUTION_POLICY: "policy",
+        ACTION1_EXECUTION_STATE_DIR: "state",
+      }).success,
+    ).toBe(false);
+  });
   it("requires separate credentials and safe public URLs", () => {
     expect(() => httpSchema.parse({})).toThrow();
     expect(() =>

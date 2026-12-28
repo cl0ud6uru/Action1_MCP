@@ -14,11 +14,14 @@ export function isStale(
   lastSeen: string | undefined,
   staleDays: number,
   now = new Date(),
-): boolean {
-  if (!lastSeen) {
-    return true;
+): boolean | null {
+  if (!lastSeen) return null;
+  try {
+    const last = parseDateInput(lastSeen).getTime();
+    return Number.isFinite(last) ? now.getTime() - last >= staleDays * 24 * 60 * 60_000 : null;
+  } catch {
+    return null;
   }
-  return now.getTime() - parseDateInput(lastSeen).getTime() >= staleDays * 24 * 60 * 60_000;
 }
 
 export function parseDateInput(value: string, now = new Date()): Date {

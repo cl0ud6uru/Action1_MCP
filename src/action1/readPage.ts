@@ -2,6 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { Action1Error } from "../errors.js";
 import type { Action1Client } from "./client.js";
+import { action1Paths } from "./endpoints.js";
 
 export const safeSegment = z
   .string()
@@ -109,9 +110,9 @@ export function parseReadPage(
   const page: Record<string, unknown> = Array.isArray(raw)
     ? { items: raw }
     : (raw as Record<string, unknown>);
-  const arrays = ["items", "data", "results", "endpoints", "organizations", "updates"]
-    .map((k) => page[k])
-    .filter(Array.isArray);
+  const keys = ["items", "data", "results", "endpoints", "organizations", "updates"];
+  if (path === action1Paths.auditEvents) keys.push("events");
+  const arrays = keys.map((k) => page[k]).filter(Array.isArray);
   const items: unknown[] | undefined = arrays[0];
   if (
     !items ||

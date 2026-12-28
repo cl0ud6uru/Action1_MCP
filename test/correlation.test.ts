@@ -75,6 +75,25 @@ describe("correlateAutomationRunners", () => {
     );
 
     expect(match?.confidence).toBe("unknown");
+    expect(match?.runner.name).toBeUndefined();
+  });
+
+  it("does not identify an unrelated, ambiguous or non-executing user as the runner", () => {
+    const event = {
+      timestamp: run.startedAt,
+      user: "one",
+      event: "Run automation",
+      objectId: run.runId,
+    };
+    for (const events of [
+      [event, { ...event, user: "two" }],
+      [{ ...event, event: "Edit automation" }],
+      [{ ...event, objectId: "run-4560" }],
+    ]) {
+      const [match] = correlateAutomationRunners([run], eventsFor(events));
+      expect(match?.confidence).toBe("unknown");
+      expect(match?.runner.name).toBeUndefined();
+    }
   });
 
   it("returns api_credential for API credential events", () => {

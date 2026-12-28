@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createServer } from "node:http";
+import { once } from "node:events";
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -18,7 +19,14 @@ import { readPatchPolicy } from "./patch/policy.js";
 import { PatchService, type PatchJob } from "./patch/service.js";
 import { registerPatchTools } from "./patch/tools.js";
 import { ACTION1_SERVER_INSTRUCTIONS } from "./mcp/contract.js";
-import { AdminConfigStore, adminSettingsSchema } from "./admin/config.js";
+import {
+  AdminConfigStore,
+  adminSettingsSchema,
+  ConfigurationConflict,
+  InvalidPolicyReference,
+} from "./admin/config.js";
+import { ZodError } from "zod";
+import { redactSecrets } from "./security/redact.js";
 import { AdminHttpService } from "./admin/http.js";
 import {
   httpSchema,
@@ -94,15 +102,27 @@ export function createAction1HttpServer(
       const status =
         error instanceof HttpError
           ? error.status
-          : adminRequest &&
-              (error instanceof SyntaxError ||
-                error instanceof TypeError ||
-                (error instanceof Error && error.constructor.name === "ZodError"))
-            ? 400
-            : 500;
+          : adminRequest && error instanceof ConfigurationConflict
+            ? 409
+            : adminRequest &&
+                (error instanceof SyntaxError ||
+                  error instanceof InvalidPolicyReference ||
+                  error instanceof ZodError)
+              ? 400
+              : 500;
       if (status === 500) logger.error("HTTP request failed");
       if (!res.headersSent && !res.destroyed) {
-        const message = status < 500 && error instanceof Error ? error.message : "Request failed";
+        // Parser and validation errors can contain slices of a password-bearing request.
+        const message =
+          status >= 500
+            ? "Request failed"
+            : error instanceof SyntaxError
+              ? "Malformed JSON"
+              : error instanceof ZodError
+                ? `Invalid input at ${error.issues.map((issue) => issue.path.join(".") || "root").join(", ")}`
+                : error instanceof Error
+                  ? redactSecrets(error.message)
+                  : "Request failed";
         if (adminRequest) {
           res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
           res.end(JSON.stringify({ error: message }));
@@ -233,11 +253,20 @@ async function main(): Promise<void> {
     patches,
     admin,
   );
-  server.listen(httpConfig.MCP_PORT, httpConfig.MCP_HOST, () => {
-    execution?.startWorker();
-    patches?.startWorker();
-    logger.info("Action1 MCP HTTP server started");
-  });
+  try {
+    server.listen(httpConfig.MCP_PORT, httpConfig.MCP_HOST);
+    await once(server, "listening");
+  } catch (error) {
+    // A failed bind never started a worker. Release only this process's locks
+    // so a transient port conflict does not require manual journal recovery.
+    patchStore?.close();
+    store?.close();
+    adminStore?.close();
+    throw error;
+  }
+  execution?.startWorker();
+  patches?.startWorker();
+  logger.info("Action1 MCP HTTP server started");
   let closing = false;
   const close = () => {
     if (closing) return;

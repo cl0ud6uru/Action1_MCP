@@ -97,13 +97,19 @@ describe("MCP read API selection", () => {
             { type: "Enterprise", id: "id", etp_enabled: "private-invalid" },
             { status },
           ),
-        )
+        );
+      if (status === 401) fetchFn.mockResolvedValueOnce(token());
+      fetchFn
         .mockResolvedValueOnce(Response.json({ etp_enabled: "yes" }))
         .mockResolvedValueOnce(Response.json({}));
       await expect(reader.get("me")).rejects.toThrow("version discovery failed");
       expect(paths()).toHaveLength(2);
       await reader.get("me");
-      expect(paths().slice(2)).toEqual(["/proxy/api/4.0/enterprise", "/proxy/api/4.0/me"]);
+      expect(paths().slice(2)).toEqual([
+        ...(status === 401 ? ["/proxy/api/3.0/oauth2/token"] : []),
+        "/proxy/api/4.0/enterprise",
+        "/proxy/api/4.0/me",
+      ]);
     },
   );
 

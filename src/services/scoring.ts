@@ -21,14 +21,19 @@ export interface ScoredAuditEvent {
 
 const executionTerms = ["run now", "run automation", "start automation", "execute", "executed"];
 
+// A package name or identifier can be embedded in JSON or a route. Substring
+// matches inside another identifier (e.g. run-1 vs run-10) are not evidence.
+function mentions(text: string, value: string): boolean {
+  const term = value.toLowerCase();
+  const word = /[a-z0-9_-]/;
+  for (let at = text.indexOf(term); at !== -1; at = text.indexOf(term, at + term.length)) {
+    if (!word.test(text[at - 1] ?? "") && !word.test(text[at + term.length] ?? "")) return true;
+  }
+  return false;
+}
+
 export function scoreAuditEvent(run: AutomationRun, event: AuditTrailEvent): ScoredAuditEvent {
-  const haystack = [
-    event.event,
-    event.objectName,
-    event.objectId,
-    event.details,
-    JSON.stringify(event.raw ?? {}),
-  ]
+  const haystack = [event.event, event.objectName, event.objectId, event.details]
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
@@ -36,21 +41,19 @@ export function scoreAuditEvent(run: AutomationRun, event: AuditTrailEvent): Sco
   let score = 0;
   let exactMatch = false;
 
-  if (run.automationId && haystack.includes(run.automationId.toLowerCase())) {
+  if (run.automationId && mentions(haystack, run.automationId)) {
     score += 60;
     exactMatch = true;
   }
-  if (run.automationName && haystack.includes(run.automationName.toLowerCase())) {
+  if (run.automationName && mentions(haystack, run.automationName)) {
     score += 50;
     exactMatch = true;
   }
-  if (run.runId && haystack.includes(run.runId.toLowerCase())) {
+  if (run.runId && mentions(haystack, run.runId)) {
     score += 35;
     exactMatch = true;
   }
-  if (
-    run.targetEndpoints.some((endpoint) => endpoint && haystack.includes(endpoint.toLowerCase()))
-  ) {
+  if (run.targetEndpoints.some((endpoint) => endpoint && mentions(haystack, endpoint))) {
     score += 25;
   }
   if (executionTerms.some((term) => haystack.includes(term))) {
@@ -101,8 +104,8 @@ export function runnerTypeFor(event?: AuditTrailEvent): RunnerType {
     return "unknown";
   }
 
-  const text = [event.user, event.event, event.details].filter(Boolean).join(" ").toLowerCase();
-  if (/api|client credential|service account/.test(text)) {
+  const text = [event.user, event.event].filter(Boolean).join(" ").toLowerCase();
+  if (/\bapi\b|client credential|service account/.test(text)) {
     return "api_credential";
   }
   if (event.user) {

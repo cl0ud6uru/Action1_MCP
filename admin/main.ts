@@ -217,7 +217,17 @@ function executionRuntimeEnabled(): boolean {
 
 function compatibleConfig(config: ConfigResponse): ConfigResponse {
   applyExclusionCompatibilityDefaults(config.executionPolicy, config.patchPolicy);
+  state.health = {};
+  state.healthCheckedAt = "";
   return config;
+}
+
+function selectOrganization(id: string): void {
+  if (id === state.selectedOrganizationId) return;
+  state.selectedOrganizationId = id;
+  state.scripts = [];
+  state.automations = [];
+  state.selectedDefinition = null;
 }
 
 async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
@@ -647,7 +657,7 @@ function renderActions(parent: HTMLElement, kind: ActionKind): void {
   ];
   controls.append(
     selectControl("Organization", orgOptions, state.selectedOrganizationId, (value) => {
-      state.selectedOrganizationId = value;
+      selectOrganization(value);
       void discover();
     }),
   );
@@ -758,16 +768,22 @@ function renderCatalog(title: string, kind: ActionKind, items: DiscoveredItem[])
 }
 
 async function loadDefinition(kind: ActionKind, sourceId: string, label: string): Promise<void> {
-  if (!state.selectedOrganizationId) return;
+  const organizationId = state.selectedOrganizationId;
+  if (!organizationId) return;
+  const pending = { label: "Loading…", value: {} };
   try {
-    state.selectedDefinition = { label: "Loading…", value: {} };
+    state.selectedDefinition = pending;
     render();
     const value = await api<unknown>(
-      `/admin/api/definitions/${encodeURIComponent(kind)}/${encodeURIComponent(state.selectedOrganizationId)}/${encodeURIComponent(sourceId)}`,
+      `/admin/api/definitions/${encodeURIComponent(kind)}/${encodeURIComponent(organizationId)}/${encodeURIComponent(sourceId)}`,
     );
+    if (state.selectedDefinition !== pending) return;
     state.selectedDefinition = { label, value };
     render();
   } catch (error) {
+    if (state.selectedDefinition !== pending) return;
+    state.selectedDefinition = null;
+    render();
     showToast(error instanceof Error ? error.message : "Unable to load definition", "error");
   }
 }
@@ -778,7 +794,9 @@ async function addDiscoveredAction(
   sourceId: string,
   approvals: PolicyEntry[],
 ): Promise<void> {
-  if (!state.config) return;
+  const organizationId = state.selectedOrganizationId;
+  const config = state.config;
+  if (!config || !organizationId) return;
   // An existing approval is not an error: scopes may deliberately differ. Warn,
   // name what already exists, and only continue when the administrator confirms.
   if (approvals.length) {
@@ -791,18 +809,17 @@ async function addDiscoveredAction(
     if (!confirmed) return;
   }
   const name = String(item.name ?? item.title ?? sourceId);
-  let hash = String(item.definitionHash ?? item.hash ?? "");
-  if (!hash) {
-    try {
-      const definition = await api<JsonObject>(
-        `/admin/api/definitions/${encodeURIComponent(kind)}/${encodeURIComponent(state.selectedOrganizationId)}/${encodeURIComponent(sourceId)}?refresh=1`,
-      );
-      hash = String(definition.definitionHash ?? "");
-      state.selectedDefinition = { label: name, value: definition };
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : "Unable to inspect definition", "error");
-      return;
-    }
+  let hash: string;
+  try {
+    const definition = await api<JsonObject>(
+      `/admin/api/definitions/${encodeURIComponent(kind)}/${encodeURIComponent(organizationId)}/${encodeURIComponent(sourceId)}?refresh=1`,
+    );
+    if (organizationId !== state.selectedOrganizationId || config !== state.config) return;
+    hash = String(definition.definitionHash ?? "");
+    state.selectedDefinition = { label: name, value: definition };
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : "Unable to inspect definition", "error");
+    return;
   }
   if (!/^[a-f0-9]{64}$/.test(hash)) {
     showToast("Action1 did not return a valid definition hash.", "error");
@@ -818,7 +835,7 @@ async function addDiscoveredAction(
     name,
     kind,
     sourceId,
-    organizationId: state.selectedOrganizationId,
+    organizationId,
     definitionHash: hash,
     allowedEndpointIds: [],
     allowedGroupNames: [],
@@ -1178,7 +1195,7 @@ function renderGlobalExclusions(parent: HTMLElement): void {
         organizationIds.map((id) => [id, organizationName(id)]),
         selectedOrganizationId,
         (value) => {
-          state.selectedOrganizationId = value;
+          selectOrganization(value);
           render();
         },
       ),
@@ -2200,6 +2217,7 @@ function renderPolicies(parent: HTMLElement): void {
   );
   const buttons = node("div", "form-actions");
   const save = button("Validate & save policies", "button accent");
+  save.type = "submit";
   const reset = button("Discard changes", "button secondary");
   // Re-fetch rather than re-render: structured edits already mutated state.config,
   // so a plain render() would not actually discard them.
@@ -2310,6 +2328,9 @@ function renderSettings(parent: HTMLElement): void {
     orgOptions.push([savedOrg, `${savedOrg} — not visible to this credential`]);
   const org = selectControl("Default organization", orgOptions, savedOrg, () => undefined);
   const rpm = inputField("Maximum API requests / minute", String(settings.maxRpm ?? 25), "number");
+  rpm.input.required = true;
+  rpm.input.min = "1";
+  rpm.input.max = "29";
   const log = selectControl(
     "Log level",
     [
@@ -2347,6 +2368,7 @@ function renderSettings(parent: HTMLElement): void {
   );
   const actions = node("div", "form-actions");
   const save = button("Save settings", "button accent");
+  save.type = "submit";
   actions.append(save);
   form.append(node("div", "panel-heading", "Runtime defaults"), grid, note, actions);
   form.addEventListener("submit", (event) => {
@@ -2364,10 +2386,6 @@ function renderSettings(parent: HTMLElement): void {
     const chosen = orgSelect?.value.trim() ?? "";
     if (chosen) next.defaultOrganizationId = chosen;
     else delete next.defaultOrganizationId;
-    // Propagate immediately: the catalog, new approvals and new patch profiles
-    // all key off the selected organization, and the administrator just said
-    // which one they mean.
-    if (chosen && chosen !== savedOrg) state.selectedOrganizationId = chosen;
     void saveConfig(pretty(state.config?.executionPolicy), pretty(state.config?.patchPolicy), next);
   });
   const restartPanel = node("article", "panel restart-panel");
@@ -2452,7 +2470,7 @@ async function saveConfig(
   patchText: string,
   settings = state.config?.settings,
 ): Promise<void> {
-  if (!state.config || !settings) return;
+  if (!state.config || !settings || state.busy) return;
   let executionPolicy: Policy;
   let patchPolicy: PatchPolicy;
   try {
@@ -2467,13 +2485,11 @@ async function saveConfig(
     );
     return;
   }
-  // The structured views mutate state.config directly; adopt the parsed documents
-  // so both write paths agree on what is about to be saved.
-  state.config.executionPolicy = executionPolicy;
-  state.config.patchPolicy = patchPolicy;
+  // Keep the form and its edits intact on validation failure. Never install
+  // unvalidated JSON into the structured editors.
+  const previousOrg = state.config.settings.defaultOrganizationId;
   try {
-    state.busy = true;
-    render();
+    appRoot.inert = true;
     const enablingAgent =
       state.config.settings.approvalMode !== "agent" && settings.approvalMode === "agent";
     const currentPassword = enablingAgent
@@ -2493,13 +2509,20 @@ async function saveConfig(
       }),
     });
     state.config = compatibleConfig(result);
+    const savedOrg = result.settings.defaultOrganizationId;
+    if (savedOrg && savedOrg !== previousOrg) selectOrganization(savedOrg);
     state.lastSaved = new Date().toLocaleTimeString();
-    showToast("Configuration saved and validated.", "success");
+    render();
+    try {
+      await loadRevisions();
+      showToast("Configuration saved and validated.", "success");
+    } catch {
+      showToast("Configuration saved. Refresh to reload revision history.", "info");
+    }
   } catch (error) {
     showToast(error instanceof Error ? error.message : "Unable to save configuration", "error");
   } finally {
-    state.busy = false;
-    render();
+    appRoot.inert = false;
   }
 }
 
@@ -2545,7 +2568,8 @@ async function rollbackRevision(revision: Revision): Promise<void> {
 }
 
 async function discover(force = false): Promise<void> {
-  if (!state.selectedOrganizationId) {
+  const organizationId = state.selectedOrganizationId;
+  if (!organizationId) {
     state.scripts = [];
     state.automations = [];
     render();
@@ -2557,15 +2581,16 @@ async function discover(force = false): Promise<void> {
     const [scripts, automations, scopes] = await Promise.all([
       api<unknown>(`/admin/api/scripts${force ? "?refresh=1" : ""}`),
       api<unknown>(
-        `/admin/api/automations?organizationId=${encodeURIComponent(state.selectedOrganizationId)}${force ? "&refresh=1" : ""}`,
+        `/admin/api/automations?organizationId=${encodeURIComponent(organizationId)}${force ? "&refresh=1" : ""}`,
       ),
       api<ScopeData>(
-        `/admin/api/scopes?organizationId=${encodeURIComponent(state.selectedOrganizationId)}${force ? "&refresh=1" : ""}`,
+        `/admin/api/scopes?organizationId=${encodeURIComponent(organizationId)}${force ? "&refresh=1" : ""}`,
       ),
     ]);
+    if (state.selectedOrganizationId !== organizationId) return;
     state.scripts = listFromResponse(scripts, ["scripts", "items"]);
     state.automations = listFromResponse(automations, ["automations", "items"]);
-    state.scopes[state.selectedOrganizationId] = scopes;
+    state.scopes[organizationId] = scopes;
   } catch (error) {
     showToast(
       error instanceof Error ? error.message : "Unable to discover Action1 resources",
@@ -2589,17 +2614,17 @@ async function refreshData(): Promise<void> {
     const [status, config, organizations] = await Promise.all([
       api<AppStatus>("/admin/api/status"),
       api<ConfigResponse>("/admin/api/config"),
-      api<unknown>("/admin/api/organizations"),
+      api<unknown>("/admin/api/organizations").catch(() => null),
     ]);
     state.status = status;
-    state.status.connected = true;
+    state.status.connected = organizations !== null;
     state.config = compatibleConfig(config);
     state.organizations = organizationList(organizations);
     // The stored default is "" when unset, so ?? would never fall through to the
     // first visible organization and nothing would be selected at all.
     if (!state.selectedOrganizationId)
-      state.selectedOrganizationId = String(
-        config.settings.defaultOrganizationId || state.organizations[0]?.id || "",
+      selectOrganization(
+        String(config.settings.defaultOrganizationId || state.organizations[0]?.id || ""),
       );
     if (config.csrf) state.status.csrf = config.csrf;
     await loadRevisions();

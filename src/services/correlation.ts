@@ -25,18 +25,26 @@ export function correlateAutomationRunners(
   return runs.map((run) => {
     const runKey = keyForRun(run);
     const scored = (auditEventsByRun.get(runKey) ?? [])
+      .filter((event) =>
+        /\b(post|run|start|execute|executed|trigger|launch|deploy)\b/i.test(event.event ?? ""),
+      )
       .map((event) => scoreAuditEvent(run, event))
+      .filter((item) => item.exactMatch)
       .sort((a, b) => b.score - a.score);
     const best = scored[0];
-    const confidence = best ? confidenceFor(best.score, best.exactMatch) : "unknown";
+    const tied =
+      best &&
+      scored.some((item) => item.score === best.score && item.event.user !== best.event.user);
+    const confidence = best && !tied ? confidenceFor(best.score, best.exactMatch) : "unknown";
     const type = confidence === "unknown" ? scheduleOrUnknown(run) : runnerTypeFor(best?.event);
+    const name = confidence === "unknown" ? undefined : best?.event.user;
 
     return {
       automation: run,
       runner: {
         type,
-        name: best?.event.user,
-        email: best?.event.user?.includes("@") ? best.event.user : undefined,
+        name,
+        email: name?.includes("@") ? name : undefined,
       },
       confidence,
       score: best?.score ?? 0,
@@ -63,6 +71,8 @@ export function correlateAutomationRunners(
 }
 
 function scheduleOrUnknown(run: AutomationRun): "system_schedule" | "unknown" {
-  const text = JSON.stringify(run.raw ?? run).toLowerCase();
-  return /schedule|scheduled/.test(text) ? "system_schedule" : "unknown";
+  const trigger = run.trigger ?? (run.raw as { trigger?: unknown } | undefined)?.trigger;
+  return typeof trigger === "string" && /^scheduled?$/i.test(trigger)
+    ? "system_schedule"
+    : "unknown";
 }

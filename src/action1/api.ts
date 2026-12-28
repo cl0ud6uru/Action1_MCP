@@ -25,6 +25,7 @@ import { parseDateInput } from "../services/time.js";
 import type { AuditTrailEvent, Endpoint, MissingUpdate, Organization } from "../types.js";
 
 export interface AuditSearchQuery {
+  organizationId?: string | undefined;
   startedAfter: string;
   startedBefore: string;
   user?: string | undefined;
@@ -39,12 +40,16 @@ interface EndpointCache {
   fetchedAt: number;
 }
 
-const updateScope = scoped.extend({ endpoint_id: safeSegment.nullish() });
-function verifiedUpdate(raw: unknown, organizationId: string, endpointId?: string) {
-  const row = updateScope.parse(raw);
+const endpointScope = scoped.extend({ endpoint_id: safeSegment.nullish() });
+function verifyEndpointScope(raw: unknown, organizationId: string, endpointId?: string) {
+  const row = endpointScope.parse(raw);
   verifyOrganization(row, organizationId);
   if (endpointId && row.endpoint_id && row.endpoint_id !== endpointId)
-    throw new Action1Error("ACTION1_API_ERROR", "Unexpected update scope");
+    throw new Action1Error("ACTION1_API_ERROR", "Unexpected endpoint scope");
+}
+
+function verifiedUpdate(raw: unknown, organizationId: string, endpointId?: string) {
+  verifyEndpointScope(raw, organizationId, endpointId);
   const update = normalizeMissingUpdate(raw, organizationId);
   if (!update.id || !update.name)
     throw new Action1Error("ACTION1_API_ERROR", "Missing update identity");
@@ -57,10 +62,23 @@ function verifiedUpdate(raw: unknown, organizationId: string, endpointId?: strin
   };
 }
 
+const endpointIdentity = endpointScope.extend({
+  device_id: safeSegment.nullish(),
+  error: z.null().optional(),
+  ok: z.literal(true).optional(),
+  success: z.literal(true).optional(),
+});
+
 function verifiedEndpoint(raw: unknown, organizationId: string) {
-  verifyOrganization(scoped.parse(raw), organizationId);
+  const row = endpointIdentity.parse(raw);
+  verifyOrganization(row, organizationId);
   const endpoint = normalizeEndpoint(raw);
-  if (!safeSegment.safeParse(endpoint.id).success) throw new Error("Invalid endpoint identity");
+  if (
+    !safeSegment.safeParse(endpoint.id).success ||
+    (row.endpoint_id && row.endpoint_id !== endpoint.id) ||
+    (row.device_id && row.device_id !== endpoint.id)
+  )
+    throw new Action1Error("ACTION1_API_ERROR", "Invalid or conflicting endpoint identity");
   return sanitizeObject(endpoint);
 }
 
@@ -143,7 +161,10 @@ export class Action1Api {
     return {
       organizationId,
       endpointId,
-      software: rows.slice(0, limit).map((row) => sanitizeObject(schema.parse(row).fields)),
+      software: rows.slice(0, limit).map((row) => {
+        verifyEndpointScope(row, organizationId, endpointId);
+        return sanitizeObject(schema.parse(row).fields);
+      }),
       offset,
       hasMore: rows.length > limit,
     };
@@ -196,52 +217,70 @@ export class Action1Api {
   }
 
   async searchAuditEvents(query: AuditSearchQuery, limit = 500): Promise<AuditTrailEvent[]> {
+    return (await this.scanAuditEvents(query, limit)).events;
+  }
+
+  async scanAuditEvents(query: AuditSearchQuery, limit: number) {
     const startedAfter = parseDateInput(query.startedAfter);
     const startedBefore = parseDateInput(query.startedBefore);
+    if (!(startedAfter < startedBefore))
+      throw new Action1Error("ACTION1_CONFIG_ERROR", "Expected startedAfter before startedBefore");
     const maxScan = query.maxScan ?? 10_000;
     const pageSize = Math.min(500, Math.max(limit, 100));
     const events: AuditTrailEvent[] = [];
+    const warnings: string[] = [];
     let scanned = 0;
-    let from = 0;
-
-    while (scanned < maxScan && events.length < limit) {
-      const rawPage = await this.client.get<unknown>(action1Paths.auditEvents, {
-        from,
-        limit: Math.min(pageSize, maxScan - scanned),
-      });
-      const pageItems = extractAuditItems(rawPage);
-      if (!pageItems.length) {
-        break;
-      }
-
-      scanned += pageItems.length;
-      let oldestInPage: Date | undefined;
-      for (const item of pageItems) {
-        const event = normalizeAuditEvent(item);
-        if (!event.timestamp) {
+    let skipped = 0;
+    let exhausted = false;
+    while (!exhausted && scanned < maxScan && events.length < limit) {
+      const page = await readPage(
+        this.client,
+        action1Paths.auditEvents,
+        {},
+        scanned,
+        Math.min(pageSize, maxScan - scanned),
+      );
+      const pageEnd = scanned + page.items.length;
+      let reachedStart = false;
+      for (const item of page.items) {
+        scanned++;
+        let event: AuditTrailEvent;
+        let timestamp: Date;
+        try {
+          event = sanitizeObject(normalizeAuditEvent(item));
+          timestamp = parseDateInput(event.timestamp);
+          if (!Number.isFinite(timestamp.getTime())) throw new Error("Invalid timestamp");
+        } catch {
+          skipped++;
           continue;
         }
-        const timestamp = parseDateInput(event.timestamp);
-        oldestInPage = !oldestInPage || timestamp < oldestInPage ? timestamp : oldestInPage;
-        if (timestamp < startedAfter || timestamp >= startedBefore) {
+        if (timestamp < startedAfter) {
+          reachedStart = true;
           continue;
         }
-        if (!matchesAuditFilter(event, query)) {
-          continue;
+        if (timestamp >= startedBefore || !matchesAuditFilter(event, query)) continue;
+        // The audit feed is enterprise-wide. Exclude explicitly out-of-scope
+        // rows before correlating against organization-specific history.
+        if (query.organizationId) {
+          try {
+            verifyOrganization(scoped.parse(item), query.organizationId);
+          } catch {
+            continue;
+          }
         }
         events.push(event);
-        if (events.length >= limit) {
-          break;
-        }
+        if (events.length === limit) break;
       }
-
-      if (oldestInPage && oldestInPage < startedAfter) {
-        break;
-      }
-      from += pageSize;
+      exhausted = scanned === pageEnd && (reachedStart || page.nextOffset === null);
     }
-
-    return events;
+    if (skipped) warnings.push(`Skipped ${skipped} audit rows with invalid timestamps.`);
+    if (!exhausted)
+      warnings.push(
+        events.length === limit
+          ? "Audit result limit reached. Narrow the time window or filters."
+          : "Audit scan limit reached. Older matching events may be missing.",
+      );
+    return { events, scanned, complete: !warnings.length, warnings };
   }
 
   async listAutomationHistory(
@@ -253,24 +292,6 @@ export class Action1Api {
   ) {
     return listAutomationHistory(this.client, organizationId, query, limit, cursor, filters);
   }
-}
-
-function extractAuditItems(payload: unknown): unknown[] {
-  if (Array.isArray(payload)) {
-    return payload;
-  }
-
-  if (payload && typeof payload === "object") {
-    const envelope = payload as Record<string, unknown>;
-    for (const key of ["items", "data", "results", "events"]) {
-      const value = envelope[key];
-      if (Array.isArray(value)) {
-        return value;
-      }
-    }
-  }
-
-  return [];
 }
 
 function matchesAuditFilter(event: AuditTrailEvent, query: AuditSearchQuery): boolean {

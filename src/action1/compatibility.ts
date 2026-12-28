@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { Action1Error } from "../errors.js";
+import { scoped, verifyOrganization } from "./readPage.js";
 
 export type ReadApiVersion = "3.0" | "4.0" | "auto";
 type Row = Record<string, unknown>;
@@ -79,13 +80,15 @@ export function normalizeReadVersion(
   if (packageId && "package_id" in config && config.package_id !== packageId) invalid();
   if (packageId && "package_id" in version && version.package_id !== packageId) invalid();
   if (organizationId) {
-    for (const source of [version, config])
-      if (
-        source.organization_id != null &&
-        source.organization_id !== "all" &&
-        source.organization_id !== organizationId
-      )
+    for (const source of [version, config]) {
+      const scope =
+        source.organization_id === "all" ? { ...source, organization_id: null } : source;
+      try {
+        verifyOrganization(scoped.parse(scope), organizationId);
+      } catch {
         invalid();
+      }
+    }
   }
   merge(version, config, [
     "version",

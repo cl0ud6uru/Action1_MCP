@@ -20,6 +20,9 @@ export function fail(error: unknown): ToolEnvelope<never> {
       : toAction1Error(error instanceof Error ? error : new Error(String(error)));
   return {
     ok: false,
+    ...(action1Error.retryAfterSeconds !== undefined
+      ? { retryAfterSeconds: action1Error.retryAfterSeconds }
+      : {}),
     error: {
       code: action1Error.code,
       message: action1Error.message,

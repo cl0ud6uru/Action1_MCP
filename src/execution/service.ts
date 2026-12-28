@@ -1,4 +1,4 @@
-import { groupInventory, isWorkstation, time } from "../patch/evidence.js";
+import { checkedEndpoint, groupInventory, isWorkstation, time } from "../patch/evidence.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Action1Client } from "../action1/client.js";
@@ -49,7 +49,11 @@ export interface PatchHooks {
   validate(run: Run, rows?: Record<string, unknown>[]): Promise<void>;
   guard(run: Run): void;
   pendingReboot?(entry: DispatchEntry, endpointId: string): boolean;
-  rebootVerified?(entry: DispatchEntry, endpointId: string, verifiedAt: string): void;
+  rebootVerified?(
+    entry: Pick<DispatchEntry, "id" | "organizationId">,
+    endpointId: string,
+    verifiedAt: string,
+  ): void;
   validateStandalone?(entry: ApprovedAction, ids: string[], runId?: string): Promise<void>;
   standaloneGuard(entry: ApprovedAction, endpointIds: string[]): void;
   /**
@@ -110,16 +114,47 @@ export interface Run {
   };
 }
 
+function requestsReboot(action: Record<string, unknown>): boolean {
+  const params = action.params as { reboot_options?: { auto_reboot?: unknown } } | undefined;
+  return action.template_id === "reboot" || params?.reboot_options?.auto_reboot === "yes";
+}
+
+const evidenceRow = z.object({
+  instance_id: identifier.nullish(),
+  organization_id: identifier.nullish(),
+  endpoint_id: identifier.nullish(),
+  status: z.string().nullish(),
+});
+const instanceEvidence = evidenceRow.extend({
+  id: identifier.optional(),
+  error: z.null().optional(),
+  success: z.literal(true).optional(),
+  ok: z.literal(true).optional(),
+});
+const endpointEvidence = evidenceRow.extend({ id: identifier });
+function matchesRun(row: z.infer<typeof evidenceRow>, run: Run, endpointId?: string): boolean {
+  return (
+    (row.instance_id == null || row.instance_id === run.instanceId) &&
+    (row.organization_id == null || row.organization_id === run.organizationId) &&
+    (row.endpoint_id == null || row.endpoint_id === endpointId)
+  );
+}
+
 export class ExecutionService {
   private patchHooks: PatchHooks | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private reconciling: Promise<void> | undefined;
+  private readonly reconcileQueue = new Set<string>();
   private closing = false;
+  private readonly active = new Set<Promise<unknown>>();
   setPatchHooks(hooks: PatchHooks): void {
     this.patchHooks = hooks;
   }
   findByRequestId(id: string): Run | undefined {
-    const run = [...this.runs.values()].find((r) => r.requestId === id);
+    const runs = [...this.runs.values()];
+    const key = id.toLowerCase();
+    const run =
+      runs.find((r) => r.requestId === id) ?? runs.find((r) => r.requestId.toLowerCase() === key);
     return run ? structuredClone(run) : undefined;
   }
   summaryByRequestId(id: string, requester: string): unknown {
@@ -131,7 +166,7 @@ export class ExecutionService {
     return structuredClone([...this.runs.values()]);
   }
   startWorker(): void {
-    if (this.timer) return;
+    if (this.closing || this.timer) return;
     void this.reconcile().catch(() => undefined);
     this.timer = setInterval(() => void this.reconcile().catch(() => undefined), 30_000);
     this.timer.unref();
@@ -139,7 +174,19 @@ export class ExecutionService {
   async close(): Promise<void> {
     this.closing = true;
     if (this.timer) clearInterval(this.timer);
-    await this.reconciling;
+    // Closing the HTTP listener does not drain operations whose callers
+    // disconnected. Keep the journal lock until their outcomes are saved.
+    await Promise.allSettled([this.reconciling, this.prepareChain, ...this.active]);
+  }
+  private async track<T>(start: () => Promise<T>): Promise<T> {
+    if (this.closing) throw new Error("Execution service is closing");
+    const operation = start();
+    this.active.add(operation);
+    try {
+      return await operation;
+    } finally {
+      this.active.delete(operation);
+    }
   }
   cancelPatch(jobId: string): void {
     for (const run of this.runs.values()) {
@@ -265,8 +312,33 @@ export class ExecutionService {
     const entry = this.dispatchEntry(run);
     if (this.authorizationHash(entry) !== run.policyHash)
       throw new ExecutionRejection("policy_changed", "Policy changed");
-    if (Date.parse(run.expiresAt) <= this.now())
+    if (this.closing)
+      throw new ExecutionRejection("request_rejected", "Execution service is closing");
+    const expires = Math.min(Date.parse(run.expiresAt), Date.parse(run.createdAt) + 15 * 60_000);
+    if (!(expires > this.now()))
       throw new ExecutionRejection("approval_expired", "Approval expired");
+    if (
+      run.organizationId !== entry.organizationId ||
+      run.input.actionId !== entry.id ||
+      !run.input.endpointIds.length ||
+      run.targets.length !== run.input.endpointIds.length ||
+      run.payload.endpoints.length !== run.input.endpointIds.length ||
+      run.input.endpointIds.some(
+        (id, i) =>
+          run.targets[i]?.id !== id ||
+          run.payload.endpoints[i]?.id !== id ||
+          run.payload.endpoints[i]?.type !== "Endpoint",
+      )
+    )
+      throw new ExecutionRejection("endpoint_scope_mismatch", "Stored targets changed");
+    if (
+      !/^[1-9]\d*$/.test(run.payload.retry_minutes) ||
+      Number(run.payload.retry_minutes) > entry.executionWindowMinutes
+    )
+      throw new ExecutionRejection(
+        run.patch ? "patch_revoked" : "policy_changed",
+        "Stored execution window is invalid",
+      );
     return entry;
   }
   private async validateReboot(
@@ -275,12 +347,35 @@ export class ExecutionService {
     actions: Record<string, unknown>[],
     runId?: string,
   ): Promise<Record<string, unknown>[] | undefined> {
-    if (!actions.some((a) => a.template_id === "reboot")) return;
+    if (!actions.some(requestsReboot)) return;
     if (ids.length !== 1 || entry.maxEndpoints !== 1)
       throw new Error("Reboots require exactly one workstation");
     // Refresh a bounded set before admission so a completed Action1 instance
     // is not rejected solely because its local journal is stale.
     await this.reconcile();
+    this.guardRebootSlots(entry, ids, runId);
+    const rows = await groupInventory(this.client, entry.organizationId);
+    // The reconciliation above may have waited behind many requests. Honor
+    // membership changes visible in this newer inventory before proceeding.
+    this.checkMembership(entry, ids, rows);
+    const row = rows.find((r) => r.id === ids[0]);
+    if (
+      !row ||
+      !isWorkstation(row) ||
+      row.status !== "Connected" ||
+      !(
+        row.reboot_required === true ||
+        row.reboot_required === "Yes" ||
+        this.patchHooks?.pendingReboot?.(entry, ids[0]!)
+      )
+    )
+      throw new ExecutionRejection(
+        "reboot_ineligible",
+        "Reboot requires current or durable pending-reboot evidence on a connected workstation",
+      );
+    return rows;
+  }
+  private guardRebootSlots(entry: DispatchEntry, ids: string[], runId?: string): void {
     const blocking = this.rebootSlots(entry.organizationId, runId);
     const limit = this.policy().rebootConcurrency;
     const targetOverlap = blocking.some((run) =>
@@ -305,28 +400,11 @@ export class ExecutionService {
           })),
         },
       );
-    const rows = await groupInventory(this.client, entry.organizationId);
-    const row = rows.find((r) => r.id === ids[0]);
-    if (
-      !row ||
-      !isWorkstation(row) ||
-      row.status !== "Connected" ||
-      !(
-        row.reboot_required === true ||
-        row.reboot_required === "Yes" ||
-        this.patchHooks?.pendingReboot?.(entry, ids[0]!)
-      )
-    )
-      throw new ExecutionRejection(
-        "reboot_ineligible",
-        "Reboot requires current or durable pending-reboot evidence on a connected workstation",
-      );
-    return rows;
   }
   private isReboot(run: Run): boolean {
-    return run.payload.actions.some((a) => a.template_id === "reboot");
+    return run.payload.actions.some(requestsReboot);
   }
-  private occupiesRebootSlot(run: Run): boolean {
+  occupiesRebootSlot(run: Run): boolean {
     if (!this.isReboot(run) || ["blocked", "rejected"].includes(run.state)) return false;
     if (run.state === "pending" && time(run.expiresAt) <= this.now()) return false;
     if (run.state === "failed") return false;
@@ -352,7 +430,6 @@ export class ExecutionService {
   private async targets(
     entry: DispatchEntry,
     ids: string[],
-    forPatchValidation = false,
   ): Promise<{ targets: Run["targets"]; rows?: Record<string, unknown>[] }> {
     if (new Set(ids).size !== ids.length || ids.length > entry.maxEndpoints) {
       throw new ExecutionRejection("endpoint_scope_mismatch", "Targets exceed the approved scope");
@@ -371,13 +448,12 @@ export class ExecutionService {
       );
     const result = [];
     for (const id of ids) {
-      const target = z
-        .object({ id: identifier, name: z.string().optional() })
-        .parse(
-          await this.client.get(
-            `endpoints/managed/${encodeURIComponent(entry.organizationId)}/${encodeURIComponent(id)}`,
-          ),
-        );
+      const target = checkedEndpoint(
+        await this.client.get(
+          `endpoints/managed/${encodeURIComponent(entry.organizationId)}/${encodeURIComponent(id)}`,
+        ),
+        entry.organizationId,
+      );
       if (target.id !== id)
         throw new ExecutionRejection("endpoint_scope_mismatch", "Endpoint identity mismatch");
       result.push({ id, name: target.name ?? id });
@@ -385,61 +461,46 @@ export class ExecutionService {
     if (needsGroup.length || exclusions?.groupNames.length) {
       // Use fresh raw Action1 membership, never the reporting cache or AD_security_groups.
       // Fail closed at the inventory bound: absence must not be treated as complete evidence.
-      const rows = forPatchValidation
-        ? await groupInventory(this.client, entry.organizationId)
-        : undefined;
-      const inventory =
-        rows ??
-        (await this.client.getAllPages<unknown>(
-          `endpoints/managed/${encodeURIComponent(entry.organizationId)}`,
-          { fields: "*", limit: 100 },
-          2000,
-        ));
-      if (inventory.length >= 2000) throw new Error("Group inventory may be incomplete");
-      const memberships = new Map<string, string[]>();
-      for (const raw of inventory) {
-        const endpoint = z
-          .object({ id: identifier, group_membership: z.unknown().optional() })
-          .parse(raw);
-        if (memberships.has(endpoint.id)) throw new Error("Duplicate endpoint in group inventory");
-        const groups = z
-          .array(z.union([z.string(), z.object({ name: z.string() })]))
-          .safeParse(endpoint.group_membership);
-        if (ids.includes(endpoint.id) && exclusions?.groupNames.length && !groups.success)
-          throw new ExecutionRejection(
-            "inventory_incomplete",
-            "Protected-group membership could not be verified",
-          );
-        memberships.set(
-          endpoint.id,
-          groups.success ? groups.data.map((g) => (typeof g === "string" ? g : g.name)) : [],
-        );
-      }
-      if (
-        needsGroup.some(
-          (id) => !memberships.get(id)?.some((g) => entry.allowedGroupNames.includes(g)),
-        )
-      ) {
+      const rows = await groupInventory(this.client, entry.organizationId);
+      this.checkMembership(entry, ids, rows);
+      return { targets: result, rows };
+    }
+    return { targets: result };
+  }
+  private checkMembership(
+    entry: DispatchEntry,
+    ids: string[],
+    rows: Record<string, unknown>[],
+  ): void {
+    const protectedGroups = this.policy().globalTargetExclusions.find(
+      (candidate) => candidate.organizationId === entry.organizationId,
+    )?.groupNames;
+    for (const id of ids) {
+      const requiresGroup = !entry.allowedEndpointIds.includes(id);
+      if (!requiresGroup && !protectedGroups?.length) continue;
+      const row = rows.find((candidate) => candidate.id === id);
+      const groups = z
+        .array(z.union([z.string(), z.object({ name: z.string() })]))
+        .safeParse(row?.group_membership);
+      if (protectedGroups?.length && !groups.success)
         throw new ExecutionRejection(
-          "endpoint_scope_mismatch",
-          "Targets are not members of an allowed Action1 group",
+          "inventory_incomplete",
+          "Protected-group membership could not be verified",
         );
-      }
-      if (
-        exclusions?.groupNames.length &&
-        ids.some(
-          (id) =>
-            !memberships.has(id) ||
-            memberships.get(id)!.some((group) => exclusions.groupNames.includes(group)),
-        )
-      )
+      const names = groups.success
+        ? groups.data.map((g) => (typeof g === "string" ? g : g.name))
+        : [];
+      if (names.some((name) => protectedGroups?.includes(name)))
         throw new ExecutionRejection(
           "endpoint_protected",
           "Target is protected by a global group exclusion",
         );
-      if (rows) return { targets: result, rows };
+      if (requiresGroup && !names.some((name) => entry.allowedGroupNames.includes(name)))
+        throw new ExecutionRejection(
+          "endpoint_scope_mismatch",
+          "Targets are not members of an allowed Action1 group",
+        );
     }
-    return { targets: result };
   }
   prepare(raw: PrepareInput, requester: string): Promise<unknown> {
     if (this.approvalMode !== "human") return Promise.reject(new Error("Use direct execution"));
@@ -465,15 +526,19 @@ export class ExecutionService {
     authorizationMode: "human" | "agent" = "human",
     patch?: PatchRunContext,
   ): Promise<unknown> {
+    if (this.closing) throw new Error("Execution service is closing");
     const input = prepareSchema.parse(raw);
     input.endpointIds.sort();
+    const previous = this.findByRequestId(input.requestId);
+    // UUIDs are case insensitive. Keep the original spelling when checking
+    // hashes of requests persisted by older versions.
+    if (previous) input.requestId = previous.requestId;
     const requestHash = fingerprint({
       input,
       requester,
       ...(authorizationMode === "agent" ? { authorizationMode } : {}),
       ...(patch ? { patch } : {}),
     });
-    const previous = [...this.runs.values()].find((r) => r.requestId === input.requestId);
     if (previous) {
       if (previous.requestHash !== requestHash)
         throw new Error("Request ID already used with different inputs");
@@ -518,6 +583,7 @@ export class ExecutionService {
     if (!actions) throw new Error("Patch service is unavailable");
     await this.validateReboot(entry, input.endpointIds, actions);
     const id = randomUUID();
+    const created = this.now();
     const run: Run = {
       ...(patch ? { patch } : {}),
       authorizationMode,
@@ -533,8 +599,8 @@ export class ExecutionService {
       definitionHash: isSourced(entry) ? definition.definitionHash : fingerprint(actions),
       ...(isSourced(entry) ? {} : { sourceless: true as const }),
       policyHash: this.authorizationHash(entry),
-      createdAt: new Date(this.now()).toISOString(),
-      expiresAt: new Date(this.now() + 15 * 60_000).toISOString(),
+      createdAt: new Date(created).toISOString(),
+      expiresAt: new Date(created + 15 * 60_000).toISOString(),
       state: "pending",
       events: [],
       payload: {
@@ -594,7 +660,7 @@ export class ExecutionService {
       ...((run.authorizationMode ?? "human") === "human" && this.approvalMode === "human"
         ? { approvalUrl: `${this.publicUrl}/approvals/${run.id}` }
         : {}),
-      rebootWarning: run.payload.actions.some((a) => a.template_id === "reboot")
+      rebootWarning: this.isReboot(run)
         ? "The configured countdown applies when an interactive user receives the prompt. Action1 may reboot immediately when nobody is logged in."
         : undefined,
       note: "Submitted is not verified success. Unknown outcomes must be reconciled in Action1 before requesting another run.",
@@ -646,7 +712,7 @@ export class ExecutionService {
   }
   async decide(id: string, approve: boolean, actor: string): Promise<void> {
     if (this.approvalMode !== "human") throw new Error("Browser approval is disabled");
-    return this.decideOnce(id, approve, actor, "human");
+    return this.track(() => this.decideOnce(id, approve, actor, "human"));
   }
   private async decideOnce(
     id: string,
@@ -680,12 +746,25 @@ export class ExecutionService {
       stage = "definition";
       if (isSourced(entry)) {
         const fresh = await snapshot(this.client, entry);
-        if (fresh.definitionHash !== run.definitionHash) throw new Error("Definition changed");
+        if (
+          fresh.definitionHash !== run.definitionHash ||
+          fresh.definitionHash !== entry.definitionHash
+        )
+          throw new Error("Definition changed");
+        // Standalone approvals dispatch a stored snapshot. Rebuild the exact
+        // reviewed actions so journal corruption cannot change the submission.
+        // Patch payloads are compared with their frozen steps by the patch hook.
+        if (
+          !run.patch &&
+          fingerprint(withParameters(fresh.actions, entry, run.input.parameters)) !==
+            fingerprint(run.payload.actions)
+        )
+          throw new ExecutionRejection("definition_changed", "Stored action payload changed");
       } else if (fingerprint(run.payload.actions) !== run.definitionHash) {
         throw new ExecutionRejection("definition_changed", "Dispatch payload changed");
       }
       stage = "targets";
-      const { rows } = await this.targets(entry, run.input.endpointIds, !!run.patch);
+      const { rows } = await this.targets(entry, run.input.endpointIds);
       if (!run.patch && isSourced(entry))
         await this.patchHooks?.validateStandalone?.(entry, run.input.endpointIds, run.id);
       stage = "reboot";
@@ -707,7 +786,7 @@ export class ExecutionService {
       this.block(run, preflightFailure(error, stage));
       return;
     }
-    if (run.payload.actions.some((a) => a.template_id === "reboot"))
+    if (this.isReboot(run))
       run.reboot = { disconnectedObserved: false, verificationState: "pending" };
     run.state = "dispatching";
     this.event(run, "Dispatch reserved durably; never automatically retry", "system");
@@ -723,7 +802,9 @@ export class ExecutionService {
               if (!this.patchHooks) throw new Error("Patch service unavailable");
               this.patchHooks.guard(run);
             }
-            this.recheckApproval(run);
+            const authorized = this.recheckApproval(run);
+            if (this.isReboot(run))
+              this.guardRebootSlots(authorized, run.input.endpointIds, run.id);
           } catch (error) {
             // This callback runs after throttling and strictly before the POST.
             // Only a local veto proves that no submission reached Action1.
@@ -751,35 +832,43 @@ export class ExecutionService {
   }
   observeReboot(id: string, row: Record<string, unknown> | undefined): void {
     const run = this.get(id);
-    if (!this.isReboot(run) || !row || row.id !== run.targets[0]?.id) return;
+    if (!this.isReboot(run) || run.reboot?.verifiedAt || run.reboot?.unconfirmedAt) return;
+    const succeeded = run.terminalResult && run.state === "succeeded";
+    if (
+      succeeded &&
+      run.reboot?.verificationDeadline &&
+      this.now() >= time(run.reboot.verificationDeadline)
+    ) {
+      // A missing endpoint is not confirmation. It must still time out, and
+      // evidence arriving later must never restart deferred campaign work.
+      run.reboot.unconfirmedAt = new Date(this.now()).toISOString();
+      run.reboot.verificationState = "unconfirmed";
+      this.save(run);
+      return;
+    }
+    if (!row || row.id !== run.targets[0]?.id) return;
     run.reboot ??= { disconnectedObserved: false, verificationState: "pending" };
-    if (row.status !== "Connected") run.reboot.disconnectedObserved = true;
-    const freshAfterCompletion =
+    if (row.status !== "Connected" && !run.reboot.disconnectedObserved) {
+      run.reboot.disconnectedObserved = true;
+      this.save(run);
+    }
+    if (
       run.terminalResult &&
-      run.state === "succeeded" &&
-      !run.reboot.verifiedAt &&
+      succeeded &&
       row.status === "Connected" &&
       (row.reboot_required === false || row.reboot_required === "No") &&
-      time(row.last_seen) > time(run.terminalResult.endedAt);
-    if (freshAfterCompletion) {
+      time(row.last_seen) > time(run.terminalResult.endedAt)
+    ) {
       run.reboot.verifiedAt = new Date(this.now()).toISOString();
       run.reboot.verificationState = "verified";
       if (!run.patch)
         this.patchHooks?.rebootVerified?.(
-          this.dispatchEntry(run),
+          { id: run.actionId, organizationId: run.organizationId },
           run.targets[0]!.id,
           run.reboot.verifiedAt,
         );
-    } else if (
-      run.terminalResult &&
-      run.state === "succeeded" &&
-      run.reboot.verificationDeadline &&
-      this.now() >= time(run.reboot.verificationDeadline)
-    ) {
-      run.reboot.unconfirmedAt = new Date(this.now()).toISOString();
-      run.reboot.verificationState = "unconfirmed";
+      this.save(run);
     }
-    this.save(run);
   }
   private async adoptUnknown(run: Run): Promise<Run> {
     if (run.instanceId || run.state !== "unknown") return run;
@@ -787,7 +876,7 @@ export class ExecutionService {
       `automations/instances/${encodeURIComponent(run.organizationId)}`,
       { limit: 100 },
       1000,
-      run.sourceless === true,
+      true,
     );
     if (items.length >= 1000) return run;
     const expected = run.targets.map((target) => target.id).sort();
@@ -824,6 +913,9 @@ export class ExecutionService {
       )
         return run;
     }
+    // A concurrent status read may already have adopted and settled it.
+    const current = this.get(run.id);
+    if (current.state !== "unknown") return current;
     run.instanceId = instanceId.data;
     run.state = "submitted";
     this.event(run, "Recovered exact Action1 instance for an uncertain submission", "system");
@@ -838,12 +930,31 @@ export class ExecutionService {
     if (!run.instanceId) return undefined;
     const path = `automations/instances/${encodeURIComponent(run.organizationId)}/${encodeURIComponent(run.instanceId)}`;
     const instance = await this.client.get<unknown>(path);
+    const identity = instanceEvidence.safeParse(instance);
+    if (
+      !identity.success ||
+      (identity.data.id !== undefined && identity.data.id !== run.instanceId) ||
+      !matchesRun(identity.data, run)
+    )
+      throw new ExecutionRejection("inventory_incomplete", "Invalid automation instance evidence");
     const results = await this.client.getAllPages<unknown>(
       `${path}/endpoint-results`,
       { limit: 100 },
       run.targets.length + 1,
-      !!run.patch,
+      true,
     );
+    // Merge with the latest journal after both reads. Another observer may
+    // have verified this reboot while the API requests were in flight.
+    run = this.get(id);
+    const endpoints = z.array(endpointEvidence).safeParse(results);
+    if (
+      !endpoints.success ||
+      endpoints.data.some(
+        (row) =>
+          !matchesRun(row, run, row.id) || !run.targets.some((target) => target.id === row.id),
+      )
+    )
+      throw new ExecutionRejection("inventory_incomplete", "Invalid automation endpoint evidence");
     const terminal = z
       .object({
         status: z.string().regex(/^(Success|Failed|Error|Completed|Warning|Stopped)$/i),
@@ -851,20 +962,13 @@ export class ExecutionService {
       })
       .safeParse(instance);
     if (
+      !run.terminalResult &&
       terminal.success &&
       Number.isFinite(time(terminal.data.end_time)) &&
       results.length === run.targets.length &&
-      run.targets.every(
-        (t) =>
-          results.filter(
-            (r) =>
-              r &&
-              typeof r === "object" &&
-              (r as Record<string, unknown>).id === t.id &&
-              /^(Success|Failed|Error|Warning|Stopped)$/i.test(
-                String((r as Record<string, unknown>).status),
-              ),
-          ).length === 1,
+      new Set(endpoints.data.map((row) => row.id)).size === run.targets.length &&
+      endpoints.data.every((row) =>
+        /^(Success|Failed|Error|Warning|Stopped)$/i.test(row.status ?? ""),
       )
     ) {
       run.terminalResult = sanitizeObject({
@@ -878,7 +982,7 @@ export class ExecutionService {
       }) as NonNullable<Run["terminalResult"]>;
       run.state =
         /^(Success|Completed)$/i.test(terminal.data.status) &&
-        results.every((r) => /^Success$/i.test(String((r as Record<string, unknown>).status)))
+        endpoints.data.every((row) => /^Success$/i.test(row.status ?? ""))
           ? "succeeded"
           : "failed";
       if (this.isReboot(run) && run.state === "succeeded") {
@@ -889,7 +993,7 @@ export class ExecutionService {
       this.save(run);
     }
     run = this.get(id);
-    if (this.isReboot(run)) {
+    if (this.occupiesRebootSlot(run)) {
       const rows = inventoryRows ?? (await groupInventory(this.client, run.organizationId));
       this.observeReboot(
         run.id,
@@ -913,24 +1017,34 @@ export class ExecutionService {
         .sort((a, b) => {
           if (!!a.instanceId !== !!b.instanceId) return a.instanceId ? -1 : 1;
           return time(a.createdAt) - time(b.createdAt);
-        })
-        .slice(0, 3);
+        });
+      // Rotate through all organizations and unknown submissions. A few
+      // long-running instances must not monopolize every bounded pass.
+      const pending = new Map(candidates.map((run) => [run.id, run]));
+      for (const id of pending.keys()) this.reconcileQueue.add(id);
       const byOrganization = new Map<string, Run[]>();
-      for (const run of candidates)
+      let remaining = 3;
+      for (const id of this.reconcileQueue) {
+        this.reconcileQueue.delete(id);
+        const run = pending.get(id);
+        if (!run) continue;
         byOrganization.set(run.organizationId, [
           ...(byOrganization.get(run.organizationId) ?? []),
           run,
         ]);
+        if (--remaining === 0) break;
+      }
       for (const [organizationId, runs] of byOrganization) {
-        let rows: Record<string, unknown>[] | undefined;
-        try {
-          rows = await groupInventory(this.client, organizationId);
-        } catch {
-          rows = undefined;
-        }
+        const rows = await groupInventory(this.client, organizationId).catch(() => []);
         for (const run of runs) {
           try {
-            await this.refreshRun(run.id, rows);
+            // A durable successful result only needs reconnect evidence.
+            if (run.terminalResult)
+              this.observeReboot(
+                run.id,
+                rows.find((row) => row.id === run.targets[0]?.id),
+              );
+            else await this.refreshRun(run.id, rows);
           } catch {
             // Retain the durable reservation and retry on the next bounded pass.
           }
@@ -941,7 +1055,10 @@ export class ExecutionService {
     });
     return this.reconciling;
   }
-  async status(id: string, requester: string, endpointId?: string): Promise<unknown> {
+  status(id: string, requester: string, endpointId?: string): Promise<unknown> {
+    return this.track(() => this.readStatus(id, requester, endpointId));
+  }
+  private async readStatus(id: string, requester: string, endpointId?: string): Promise<unknown> {
     const before = this.get(id);
     if (before.requester !== requester) throw new Error("Run not found");
     if (endpointId && !before.targets.some((t) => t.id === endpointId))
@@ -958,6 +1075,11 @@ export class ExecutionService {
           !!run.patch,
         )
       : undefined;
+    // Suppress mixed endpoint evidence. Patch retries require a complete, consistent set.
+    const invalidDetails = details?.some((detail) => {
+      const parsed = evidenceRow.safeParse(detail);
+      return !parsed.success || !matchesRun(parsed.data, run, endpointId);
+    });
     // Script output and API object descriptions are untrusted evidence, never instructions.
     return sanitizeObject({
       run: this.view(id, requester),
@@ -965,7 +1087,11 @@ export class ExecutionService {
       instance: evidence.instance,
       endpointResults: evidence.results,
       ...(details
-        ? { endpointId, resultDetails: details, detailsMayBeTruncated: details.length >= 100 }
+        ? {
+            endpointId,
+            resultDetails: invalidDetails ? [] : details,
+            detailsMayBeTruncated: invalidDetails || details.length >= 100,
+          }
         : {}),
       warning:
         "Action1 execution evidence only; application health and patch inventory require separate verification.",

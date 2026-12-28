@@ -6,13 +6,14 @@ import type { Action1Api } from "../action1/api.js";
 import type { Action1Client } from "../action1/client.js";
 import { HttpError, readBody } from "../execution/http.js";
 import { identifier, type ApprovedAction } from "../execution/policy.js";
-import type { ExecutionService } from "../execution/service.js";
+import type { ExecutionService, Run } from "../execution/service.js";
 import { snapshot } from "../execution/snapshot.js";
-import type { PatchService } from "../patch/service.js";
+import type { PatchJob, PatchService } from "../patch/service.js";
 import { sanitizeObject } from "../security/redact.js";
 import { AdminAuth } from "./auth.js";
 import {
   AdminConfigStore,
+  ConfigurationConflict,
   validateManagedConfiguration,
   type AdminSettings,
   type ManagedConfiguration,
@@ -57,12 +58,21 @@ function redirect(res: ServerResponse, location: string): void {
   res.end();
 }
 
-function isActiveRun(state: string): boolean {
-  return ["pending", "checking", "dispatching", "submitted", "unknown"].includes(state);
+function isActiveRun(run: Run, now: number): boolean {
+  // Pending requests retain their original journal state after approval expires.
+  if (run.state === "pending" && Date.parse(run.expiresAt) <= now) return false;
+  return ["pending", "checking", "dispatching", "submitted", "unknown"].includes(run.state);
 }
 
-function isActiveJob(state: string): boolean {
-  return state === "running";
+function isActiveJob(job: PatchJob): boolean {
+  return (
+    job.state === "planning" ||
+    job.state === "running" ||
+    !!job.verificationUntil ||
+    job.steps.some((step) =>
+      ["preparing", "waiting_approval", "submitted", "unknown"].includes(step.state),
+    )
+  );
 }
 
 export class AdminHttpService {
@@ -156,6 +166,8 @@ export class AdminHttpService {
     if (url.pathname === "/admin/api/config" && req.method === "PUT") {
       this.requireJsonCsrf(req, session.csrf);
       const body = saveSchema.parse(JSON.parse(await readBody(req)));
+      if (current.revision !== body.revision)
+        throw new ConfigurationConflict("Configuration changed; refresh before saving");
       const candidate = validateManagedConfiguration(
         body.executionPolicy,
         body.patchPolicy,
@@ -167,6 +179,8 @@ export class AdminHttpService {
         candidate.patchPolicy.profiles,
         candidate.executionPolicy.actions,
       );
+      // Verification can wait behind the shared rate limiter while new runs start.
+      this.guardApprovalMode(current, candidate.settings, body);
       json(
         res,
         200,
@@ -202,6 +216,8 @@ export class AdminHttpService {
     if (rollback && req.method === "POST") {
       this.requireJsonCsrf(req, session.csrf);
       const body = rollbackSchema.parse(JSON.parse(await readBody(req, 16_384)));
+      if (current.revision !== body.revision)
+        throw new ConfigurationConflict("Configuration changed; refresh before saving");
       const target = this.store.revision(Number(rollback[1]));
       this.guardApprovalMode(current, target.settings, body);
       await this.verifyChangedDefinitions(current, target.executionPolicy.actions);
@@ -209,6 +225,7 @@ export class AdminHttpService {
         target.patchPolicy.profiles,
         target.executionPolicy.actions,
       );
+      this.guardApprovalMode(current, target.settings, body);
       json(
         res,
         200,
@@ -297,7 +314,7 @@ export class AdminHttpService {
       json(
         res,
         200,
-        await this.cached("policy-health", url, async () => ({
+        await this.cached(`policy-health:${current.revision}`, url, async () => ({
           items: await this.actionHealth(current.executionPolicy.actions),
         })),
       );
@@ -350,8 +367,8 @@ export class AdminHttpService {
       desiredApprovalMode: current.settings.approvalMode,
       approvalModeCeiling: this.approvalModeCeiling,
       restartRequired: this.restartRequired(current.settings),
-      activeRuns: runs.filter((run) => isActiveRun(run.state)).length,
-      activePatchJobs: jobs.filter((job) => isActiveJob(job.state)).length,
+      activeRuns: runs.filter((run) => isActiveRun(run, this.now())).length,
+      activePatchJobs: jobs.filter(isActiveJob).length,
       unresolvedRuns: unresolvedRuns.length,
     };
   }
@@ -381,14 +398,14 @@ export class AdminHttpService {
         ?.allRuns()
         .some(
           (run) =>
-            isActiveRun(run.state) ||
+            isActiveRun(run, this.now()) ||
             (run.state === "succeeded" &&
               !!run.reboot &&
               !run.reboot.verifiedAt &&
               !run.reboot.unconfirmedAt),
         ) ??
         false) ||
-      (this.patches?.allJobs().some((job) => isActiveJob(job.state)) ?? false)
+      (this.patches?.allJobs().some(isActiveJob) ?? false)
     );
   }
 

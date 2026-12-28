@@ -447,3 +447,86 @@ describe("complete inventory required for patch jobs", () => {
     ).resolves.toEqual([]);
   });
 });
+
+describe("shared session and bounded inventory reads", () => {
+  function session(...responses: Response[]) {
+    const fetchFn = vi.fn<typeof fetch>();
+    for (const response of responses) fetchFn.mockResolvedValueOnce(response);
+    const client = new Action1Client({
+      baseUrl: "https://example.test/api/3.0",
+      clientId: "client",
+      clientSecret: "mock-secret",
+      maxRpm: 25,
+      fetchFn,
+    });
+    return { client, fetchFn };
+  }
+
+  const token = (value = "old") => jsonResponse({ access_token: value, expires_in: 3600 });
+
+  it("invalidates a rejected token across readers without replaying a submission or exposing the body", async () => {
+    const { client, fetchFn } = session(
+      token(),
+      jsonResponse({ detail: "mock-secret" }, 401),
+      token("fresh"),
+      jsonResponse({ items: [] }),
+    );
+    const reader = client.forReadApi("3.0");
+    await expect(client.applyAutomation("org", {})).rejects.toMatchObject({
+      code: "ACTION1_AUTH_FAILED",
+      message: expect.not.stringContaining("mock-secret"),
+    });
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    await reader.get("organizations");
+    expect(fetchFn.mock.calls[3]?.[1]?.headers).toMatchObject({ authorization: "Bearer fresh" });
+  });
+
+  it.each([
+    { items: [], error: "unavailable" },
+    { items: [], success: false },
+    { items: ["a"], total: 1, total_items: 2 },
+    { items: ["a"], from: 1 },
+    { items: ["a"], limit: 1 },
+    { items: ["a"], total: 1, next_page: "/API/items?from=1" },
+    { items: ["a"], next_page: 1, nextPage: 2 },
+    { items: ["a", "b"], limit: 1 },
+  ])("does not accept ambiguous operational evidence %j", async (page) => {
+    const { client, fetchFn } = session(token(), jsonResponse(page));
+    await expect(client.getAllPages("items", { limit: 100 }, 2000, true)).rejects.toMatchObject({
+      code: "ACTION1_API_ERROR",
+    });
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    [{ items: [], next_page: "cursor" }],
+    [
+      { items: ["a"], next_page: "cursor" },
+      { items: ["b"], next_page: "cursor" },
+    ],
+  ])("stops non-progressing discovery pages", async (...pages) => {
+    const { client, fetchFn } = session(token(), ...pages.map((page) => jsonResponse(page)));
+    await expect(client.getAllPages("items")).rejects.toMatchObject({ code: "ACTION1_API_ERROR" });
+    expect(fetchFn).toHaveBeenCalledTimes(1 + pages.length);
+  });
+
+  it("uses the actual page size and preserves the original filters across capped pages", async () => {
+    const { client, fetchFn } = session(
+      token(),
+      jsonResponse({ items: ["a"], limit: 1, total: 3 }),
+      jsonResponse({ items: ["b"], next_page: "/API/items?from=2&fields=other", total: 3 }),
+      jsonResponse({ items: ["c"], total: 3 }),
+    );
+    await expect(client.getAllPages("items", { fields: "*", limit: 100 })).resolves.toEqual([
+      "a",
+      "b",
+      "c",
+    ]);
+    for (const [offset, [url]] of fetchFn.mock.calls.slice(1).entries()) {
+      const parsed = new URL(String(url));
+      expect(parsed.pathname).toBe("/api/3.0/items");
+      expect(parsed.searchParams.get("fields")).toBe("*");
+      expect(parsed.searchParams.get("from")).toBe(String(offset));
+    }
+  });
+});

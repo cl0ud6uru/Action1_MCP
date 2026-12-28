@@ -23,6 +23,8 @@ The admin boundary itself remains environment-controlled: credentials, Action1 c
 
 When the admin UI is enabled and its config directory is empty, the server imports the existing configured execution and patch policy files, validates them, and records the result as the initial revision. Import does not modify the source files. After import, the managed copies in `ACTION1_ADMIN_CONFIG_DIR` are authoritative.
 
+The server checks each revision against its recorded fingerprint before applying schema defaults. A mismatch blocks use of that revision, including startup if it is current, and prevents rollback to a changed snapshot. Restore the original files and matching metadata from a trusted backup with the service stopped.
+
 `ACTION1_EXECUTION_POLICY` is optional when the admin interface is enabled. If it is omitted on an empty managed volume, revision 1 starts with execution and patching disabled so policy can be built through the UI. Keep the path for the first startup when importing an existing policy; it is no longer read after the managed revision exists.
 
 The directory should be backed up with the service stopped or before a policy change. It contains administrator-owned policy, operational settings, revision snapshots, and audit metadata. Protect it as sensitive data: the directory is intended to have mode `0700` and files mode `0600`; never commit it or expose it through the web server.

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createServer, type Server } from "node:http";
+import type { Server } from "node:http";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -9,7 +9,9 @@ import { AdminConfigStore, validateManagedConfiguration } from "../src/admin/con
 import { AdminHttpService } from "../src/admin/http.js";
 import type { Action1Api } from "../src/action1/api.js";
 import type { Action1Client } from "../src/action1/client.js";
-import { HttpError, httpSchema } from "../src/execution/http.js";
+import { createAction1HttpServer } from "../src/http.js";
+import { Logger } from "../src/logger.js";
+import { httpSchema } from "../src/execution/http.js";
 import { snapshot } from "../src/execution/snapshot.js";
 
 const servers: Server[] = [];
@@ -27,7 +29,13 @@ afterEach(async () => {
 });
 
 function makeService(
-  options: { ceiling?: "human" | "agent"; active?: boolean; pendingReboot?: boolean } = {},
+  options: {
+    ceiling?: "human" | "agent";
+    active?: boolean;
+    pendingReboot?: boolean;
+    runs?: () => unknown[];
+    jobs?: unknown[];
+  } = {},
 ) {
   const directory = mkdtempSync(join(tmpdir(), "action1-admin-http-"));
   directories.push(directory);
@@ -56,12 +64,14 @@ function makeService(
     ]),
   } as unknown as Action1Api;
   const execution =
-    options.active || options.pendingReboot
+    options.active || options.pendingReboot || options.runs
       ? ({
-          allRuns: () =>
-            options.pendingReboot
-              ? [{ state: "succeeded", reboot: { verificationState: "pending" } }]
-              : [{ state: "submitted" }],
+          allRuns:
+            options.runs ??
+            (() =>
+              options.pendingReboot
+                ? [{ state: "succeeded", reboot: { verificationState: "pending" } }]
+                : [{ state: "submitted" }]),
         } as never)
       : undefined;
   const restart = vi.fn();
@@ -75,18 +85,19 @@ function makeService(
     store.current().settings,
     options.ceiling ?? "human",
     execution,
-    undefined,
+    options.jobs ? ({ allJobs: () => options.jobs } as never) : undefined,
     { restart },
   );
-  const server = createServer(async (req, res) => {
-    try {
-      await service.handle(req, res);
-    } catch (error) {
-      const status = error instanceof HttpError ? error.status : 500;
-      if (!res.headersSent) res.writeHead(status, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: error instanceof Error ? error.message : "Request failed" }));
-    }
-  });
+  const config = httpSchema.parse({ MCP_BEARER_TOKEN: "m".repeat(40) });
+  const server = createAction1HttpServer(
+    config,
+    api,
+    new Logger("error"),
+    {},
+    undefined,
+    undefined,
+    service,
+  );
   servers.push(server);
   server.listen(0, "127.0.0.1");
   return once(server, "listening").then(() => ({
@@ -95,7 +106,7 @@ function makeService(
     client,
     getAllPages,
     restart,
-    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    url: (config.MCP_PUBLIC_URL = `http://127.0.0.1:${(server.address() as AddressInfo).port}`),
   }));
 }
 
@@ -197,6 +208,101 @@ describe("admin HTTP service", () => {
     expect(active.restart).not.toHaveBeenCalled();
   });
 
+  it("excludes expired pending approvals from status and restart checks", async () => {
+    const { url } = await makeService({
+      runs: () => [{ state: "pending", expiresAt: new Date(0).toISOString() }],
+    });
+    const { cookie, csrf } = await login(url);
+    const status = await fetch(`${url}/admin/api/status`, { headers: { cookie } });
+    expect(await status.json()).toMatchObject({ activeRuns: 0 });
+    const response = await fetch(`${url}/admin/api/restart`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json", "x-csrf-token": csrf },
+      body: JSON.stringify({ currentPassword: "p".repeat(40) }),
+    });
+    expect(response.status).toBe(202);
+  });
+
+  it.each([
+    { state: "planning", steps: [] },
+    { state: "stopped", steps: [{ state: "unknown" }] },
+    { state: "deadline", steps: [], verificationUntil: "2099-01-01T00:00:00Z" },
+  ])("blocks restart for ongoing patch work %j", async (job) => {
+    const { url } = await makeService({ jobs: [job] });
+    const { cookie, csrf } = await login(url);
+    const status = await fetch(`${url}/admin/api/status`, { headers: { cookie } });
+    expect(await status.json()).toMatchObject({ activePatchJobs: 1 });
+    const response = await fetch(`${url}/admin/api/restart`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json", "x-csrf-token": csrf },
+      body: JSON.stringify({ currentPassword: "p".repeat(40) }),
+    });
+    expect(response.status).toBe(409);
+  });
+
+  it("rejects malformed and stale saves without reflecting request bodies or writing a revision", async () => {
+    const { url, store } = await makeService();
+    const { cookie, csrf } = await login(url);
+    const save = (body: string) =>
+      fetch(`${url}/admin/api/config`, {
+        method: "PUT",
+        headers: { cookie, "content-type": "application/json", "x-csrf-token": csrf },
+        body,
+      });
+    const malformed = await save('{"currentPassword":mock-sensitive-value}');
+    expect(malformed.status).toBe(400);
+    expect(await malformed.text()).not.toContain("mock-sensitive-value");
+    const { settings, executionPolicy, patchPolicy } = store.current();
+    const stale = await save(
+      JSON.stringify({ revision: 2, settings, executionPolicy, patchPolicy }),
+    );
+    expect(stale.status).toBe(409);
+    expect(store.current().revision).toBe(1);
+  });
+
+  it("rechecks approval mode at commit if execution began during definition verification", async () => {
+    let active = false;
+    const { url, store, client } = await makeService({
+      ceiling: "agent",
+      runs: () => (active ? [{ state: "submitted" }] : []),
+    });
+    const { cookie, csrf } = await login(url);
+    const source = { kind: "script" as const, organizationId: "org-1", sourceId: "script-1" };
+    const definition = await snapshot(client, source);
+    const originalGet = vi.mocked(client.get).getMockImplementation()!;
+    vi.mocked(client.get).mockImplementation(async (...args) => {
+      active = true;
+      return originalGet(...args);
+    });
+    const { settings, executionPolicy, patchPolicy } = store.current();
+    const response = await fetch(`${url}/admin/api/config`, {
+      method: "PUT",
+      headers: { cookie, "content-type": "application/json", "x-csrf-token": csrf },
+      body: JSON.stringify({
+        revision: 1,
+        settings: { ...settings, approvalMode: "agent" },
+        currentPassword: "p".repeat(40),
+        agentModeAcknowledgement: "ENABLE AGENT MODE",
+        executionPolicy: {
+          ...executionPolicy,
+          actions: [
+            {
+              ...source,
+              id: "action-1",
+              name: "Status",
+              definitionHash: definition.definitionHash,
+              allowedGroupNames: ["Group"],
+            },
+          ],
+        },
+        patchPolicy,
+      }),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.text()).toContain("work is active");
+    expect(store.current().settings.approvalMode).toBe("human");
+  });
+
   it("caches Action1 discovery for one minute and refreshes on demand", async () => {
     const { url, getAllPages } = await makeService();
     const session = await login(url);
@@ -292,6 +398,11 @@ describe("admin HTTP service", () => {
     expect(
       (await (await fetch(`${url}/admin/api/policy-health?refresh=1`, { headers })).json()).cached,
     ).toBe(false);
+    const changed = store.current();
+    changed.executionPolicy.actions = [];
+    store.save(changed, "admin", changed.revision);
+    const updated = await fetch(`${url}/admin/api/policy-health`, { headers });
+    expect(await updated.json()).toMatchObject({ cached: false, items: [] });
   });
 
   it("rejects a reboot role whose pinned definition is not exactly one reboot step", async () => {

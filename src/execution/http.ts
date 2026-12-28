@@ -5,6 +5,18 @@ import { fingerprint } from "./policy.js";
 import type { ExecutionService } from "./service.js";
 import { sanitizeObject } from "../security/redact.js";
 
+// Compose and .env.example provide blank values for disabled optional credentials.
+// Enabled features still require both fields in the checks below.
+const emptyAsMissing = (value: unknown) => (value === "" ? undefined : value);
+const optionalUsername = z.preprocess(
+  emptyAsMissing,
+  z
+    .string()
+    .regex(/^[A-Za-z0-9_.@-]{1,100}$/)
+    .optional(),
+);
+const optionalPassword = z.preprocess(emptyAsMissing, z.string().min(32).optional());
+
 export const httpSchema = z
   .object({
     MCP_HOST: z.string().default("127.0.0.1"),
@@ -22,16 +34,10 @@ export const httpSchema = z
     ACTION1_PATCH_POLICY: z.string().min(1).optional(),
     ACTION1_ADMIN_ENABLED: z.enum(["true", "false"]).default("false"),
     ACTION1_ADMIN_CONFIG_DIR: z.string().min(1).optional(),
-    ACTION1_ADMIN_USERNAME: z
-      .string()
-      .regex(/^[A-Za-z0-9_.@-]{1,100}$/)
-      .optional(),
-    ACTION1_ADMIN_PASSWORD: z.string().min(32).optional(),
-    ACTION1_APPROVAL_USERNAME: z
-      .string()
-      .regex(/^[A-Za-z0-9_.@-]{1,100}$/)
-      .optional(),
-    ACTION1_APPROVAL_PASSWORD: z.string().min(32).optional(),
+    ACTION1_ADMIN_USERNAME: optionalUsername,
+    ACTION1_ADMIN_PASSWORD: optionalPassword,
+    ACTION1_APPROVAL_USERNAME: optionalUsername,
+    ACTION1_APPROVAL_PASSWORD: optionalPassword,
   })
   .superRefine((config, ctx) => {
     if (config.ACTION1_PATCH_POLICY && config.ACTION1_EXECUTION_ENABLED !== "true")
@@ -40,8 +46,9 @@ export const httpSchema = z
         path: ["ACTION1_PATCH_POLICY"],
         message: "Patch jobs require HTTP execution",
       });
-    const url = new URL(config.MCP_PUBLIC_URL);
+    const url = URL.parse(config.MCP_PUBLIC_URL);
     if (
+      !url ||
       url.username ||
       url.password ||
       url.search ||

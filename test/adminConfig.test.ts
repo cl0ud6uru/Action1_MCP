@@ -4,6 +4,7 @@ import {
   cpSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -245,6 +246,72 @@ describe("AdminConfigStore", () => {
       excludeNames: ["*Keep Profile Only*"],
       excludePackageIds: ["profile-package"],
     });
+  });
+
+  it("keeps broader profile exclusions and distinct names when a global rule is narrower", () => {
+    const input = patch();
+    input.globalUpdateExclusions.excludeNames = ["VMware Tools", "A-B", "更新"];
+    const profile = input.profiles[0]!;
+    delete profile.nativeActionId;
+    const exclusions = ["*VMware*Tools*", "AB", "別の更新"];
+    profile.updateSelection = {
+      excludeNames: exclusions,
+      excludePackageIds: [],
+      requireCatalogApproval: false,
+      installDelayDays: 0,
+    };
+    const result = validateManagedConfiguration(policy(), input, settings());
+    expect(result.patchPolicy.profiles[0]!.updateSelection?.excludeNames).toEqual(exclusions);
+  });
+
+  it("rejects an altered revision on read or rollback even if it still passes schema validation", () => {
+    const root = directory();
+    const store = new AdminConfigStore(root, { settings: settings() });
+    try {
+      const first = store.current();
+      store.save(first, "admin", first.revision);
+      writeFileSync(
+        join(root, "revisions", "1", "settings.json"),
+        JSON.stringify({ ...first.settings, approvalMode: "agent" }),
+      );
+      expect(() => store.revision(1)).toThrow("fingerprint mismatch");
+      expect(() => store.rollback(1, "admin", 2)).toThrow("fingerprint mismatch");
+      expect(store.current()).toMatchObject({ revision: 2, settings: { approvalMode: "human" } });
+    } finally {
+      store.close();
+    }
+  });
+
+  it("validates metadata before switching CURRENT and preserves pre-default fingerprints", () => {
+    const root = directory();
+    const store = new AdminConfigStore(root, { settings: settings() });
+    try {
+      const first = store.current();
+      expect(() => store.save(first, "", 1)).toThrow();
+      expect(store.current().revision).toBe(1);
+      expect(readdirSync(join(root, "revisions"))).toEqual(["1"]);
+      const legacy = { version: 1 };
+      const metadataPath = join(root, "revisions", "1", "metadata.json");
+      const previous = fingerprint({
+        settings: legacy,
+        executionPolicy: first.executionPolicy,
+        patchPolicy: first.patchPolicy,
+      });
+      writeFileSync(join(root, "revisions", "1", "settings.json"), JSON.stringify(legacy));
+      writeFileSync(
+        metadataPath,
+        JSON.stringify({
+          ...JSON.parse(readFileSync(metadataPath, "utf8")),
+          fingerprint: previous,
+        }),
+      );
+      const current = store.current();
+      expect(current.settings.maxRpm).toBe(25);
+      store.save(current, "admin", 1);
+      expect(store.revisions()[0]!.previousFingerprint).toBe(previous);
+    } finally {
+      store.close();
+    }
   });
 
   it("repairs restored file permissions and skips a complete orphan revision", () => {

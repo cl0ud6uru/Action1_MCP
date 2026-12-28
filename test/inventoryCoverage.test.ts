@@ -51,6 +51,137 @@ async function connect(read: (url: URL) => unknown) {
 
 const risk = "action1_summarize_patch_risk";
 
+it("continues the text summary at the first row that was not shown", async () => {
+  const { call } = await connect(() => ({
+    items: Array.from({ length: 52 }, (_, i) => endpoint(i)),
+    total_items: 52,
+  }));
+  const name = "action1_search_endpoints";
+  const first = await call(name, { limit: 100 });
+  expect(first.data.pagination).toMatchObject({ limit: 25, hasMore: true, nextOffset: 25 });
+  const next = await call(name, { limit: 100, offset: first.data.pagination.nextOffset });
+  expect(next.data.endpoints[0].id).toBe("ep-25");
+  expect(next.data.pagination.nextOffset).toBe(50);
+  const full = await call(name, { limit: 100, responseMode: "full" });
+  expect(full.data.endpoints).toHaveLength(52);
+  expect(full.data.pagination.nextOffset).toBeNull();
+});
+
+it("never marks a truncated missing-update summary as complete", async () => {
+  const { call } = await connect((url) =>
+    url.pathname.endsWith("/missing-updates")
+      ? {
+          items: Array.from({ length: 26 }, (_, i) => ({ id: "update-" + i, name: "App" })),
+          total_items: 26,
+        }
+      : { items: [endpoint(1)], total_items: 1 },
+  );
+  const result = await call("action1_get_endpoint_missing_updates", {
+    endpointIdOrName: "ep-1",
+    limit: 50,
+  });
+  expect(result.data).toMatchObject({
+    complete: false,
+    modelRowsTruncated: true,
+    nextAction: { instruction: expect.stringContaining("responseMode='full'") },
+  });
+});
+
+const auditWindow = {
+  startedAfter: "2026-05-18T00:00:00Z",
+  startedBefore: "2026-05-19T00:00:00Z",
+};
+
+it("advances by actual audit rows, filters locally and withholds raw audit payloads", async () => {
+  const requests: number[] = [];
+  const { call } = await connect((url) => {
+    const from = Number(url.searchParams.get("from"));
+    requests.push(from);
+    return {
+      from,
+      limit: 1,
+      total_items: "2",
+      events: [
+        {
+          timestamp: "2026-05-18_10-15-00",
+          event: from === 1 ? "POST" : "GET",
+          user_name: "test-user",
+          details: { name: "Deploy Updates", secret: "hidden" },
+          arbitrary: "hidden",
+        },
+      ],
+    };
+  });
+  const result = await call("action1_search_audit_trail", { ...auditWindow, search: "deploy" });
+  expect(requests).toEqual([0, 1]);
+  expect(result.data).toMatchObject({
+    events: [{ user: "test-user", event: "POST" }],
+    scanned: 2,
+    complete: true,
+  });
+  expect(JSON.stringify(result)).not.toMatch(/hidden|arbitrary|"raw"/);
+});
+
+it("keeps bounded and invalid audit evidence visibly incomplete", async () => {
+  const { call } = await connect(() => ({
+    total_items: 101,
+    items: Array.from({ length: 100 }, (_, i) => ({
+      event: "GET",
+      timestamp: i ? "2026-05-18_10-15-00" : "unknown",
+    })),
+  }));
+  const result = await call("action1_search_audit_trail", { ...auditWindow, maxScan: 100 });
+  expect(result.data).toMatchObject({ events: [], scanned: 100, complete: false });
+  expect(result.warnings).toEqual([
+    expect.stringContaining("invalid timestamp"),
+    expect.stringContaining("scan limit"),
+  ]);
+});
+
+it("finds a runner beyond the first history row from a partial audit identity", async () => {
+  const run = {
+    start_time: "2026-05-18_10-15-00",
+    status: "Success",
+    name: "Deploy Updates",
+    id: "run-1",
+    schedule_id: "schedule-1",
+    endpoint_names: ["PC-1"],
+  };
+  const audit = {
+    timestamp: run.start_time,
+    user: "candidate",
+    event: "POST",
+    details: { name: run.name },
+  };
+  const { call } = await connect((url) => {
+    if (url.pathname.endsWith("/instances/org"))
+      return {
+        items: [{ ...run, id: "run-2", name: "Unrelated" }, run],
+        total_items: 2,
+      };
+    return {
+      items: [
+        { ...audit, user: "other", organization_id: "different" },
+        { ...audit, user: "unrelated", details: { run: "run-10" } },
+        audit,
+      ],
+      total_items: 3,
+    };
+  });
+  const result = await call("action1_find_automation_runner", {
+    automationName: run.name,
+    approximateStartedAt: run.start_time,
+    limitCandidates: 1,
+  });
+  expect(result.data.matches).toMatchObject([
+    {
+      automation: { runId: run.id },
+      runner: { type: "user", name: "candidate" },
+    },
+  ]);
+  expect(result.data.matches[0].evidence).toHaveLength(2);
+});
+
 function endpoint(id: number, critical = false) {
   return {
     id: "ep-" + id,
@@ -394,15 +525,54 @@ it("warns on an offline address and never reuses it when Action1 omits the addre
   expect(missing.warnings).toContainEqual(expect.stringMatching(/no usable IPv4/i));
 });
 
-it.each([{ id: "ep-2" }, { organization_id: "other" }])(
-  "rejects an IP from a different endpoint or organization (%j)",
-  async (mismatch) => {
-    const { call } = await connect(() => ({ ...endpoint(1), address: "192.0.2.12", ...mismatch }));
-    const result = await call("action1_get_endpoint_ip", { endpointId: "ep-1" });
-    expect(result.ok).toBe(false);
-    expect(JSON.stringify(result)).not.toContain("192.0.2.12");
-  },
-);
+it.each([
+  { id: "ep-2" },
+  { endpoint_id: "ep-2" },
+  { device_id: "ep-2" },
+  { organization_id: "other" },
+  { ok: false },
+])("rejects an IP from a different endpoint or organization (%j)", async (mismatch) => {
+  const { call } = await connect(() => ({ ...endpoint(1), address: "192.0.2.12", ...mismatch }));
+  const result = await call("action1_get_endpoint_ip", { endpointId: "ep-1" });
+  expect(result.ok).toBe(false);
+  expect(JSON.stringify(result)).not.toContain("192.0.2.12");
+});
+
+it("refuses installed software attributed to another endpoint", async () => {
+  const { call } = await connect(() => ({
+    items: [{ endpoint_id: "ep-2", fields: { Name: "Other software" } }],
+    total_items: 1,
+  }));
+  const result = await call("action1_get_endpoint_installed_software", { endpointId: "ep-1" });
+  expect(result.ok).toBe(false);
+  expect(JSON.stringify(result)).not.toContain("Other software");
+});
+
+it("excludes same-named AD groups and reports failed member lookups as incomplete", async () => {
+  const { call } = await connect((url) => {
+    if (url.pathname.endsWith("/ep-2/missing-updates"))
+      return Response.json({ error: "private diagnostic" }, { status: 503 });
+    return {
+      items: [
+        { ...endpoint(1, true), AD_security_groups: ["Lab"], group_membership: ["Other"] },
+        { ...endpoint(2, true), group_membership: ["Lab"] },
+      ],
+      total_items: 2,
+    };
+  });
+  const result = await call("action1_search_updates_across_group", {
+    groupName: "Lab",
+    updateQuery: "App",
+  });
+  expect(result.data.summary).toMatchObject({
+    groupEndpointsTotal: 1,
+    groupEndpointsScanned: 0,
+    failedEndpointLookups: 1,
+    missingUpdatesMayBeTruncated: true,
+  });
+  expect(result.warnings).toEqual([expect.stringContaining("PC-2")]);
+  expect(JSON.stringify(result)).not.toContain("private diagnostic");
+});
 
 it("looks up the exact endpoint beyond a bounded window and checks its returned ID", async () => {
   const { call } = await connect((url) => {
@@ -456,18 +626,43 @@ it("keeps exact package/version IDs across an empty filtered page and checks the
   });
 });
 
-it.each([{ scope: { organization_id: "other" } }, { organization_ids: ["org", "other"] }])(
-  "rejects out-of-scope update data",
-  async (mismatch) => {
-    const { call } = await connect(() => ({
-      items: [{ id: "private-id", name: "private-name", ...mismatch }],
-      total_items: 1,
-    }));
-    const result = await call("action1_list_available_updates");
-    expect(result.ok).toBe(false);
-    expect(JSON.stringify(result)).not.toContain("private-");
-  },
-);
+it("never classifies explicit declines, ambiguous approvals or Not approved as Approved", async () => {
+  const approved = { organization_id: "org", status: "Approved" };
+  const versions = [
+    { approval_status: "Not approved" },
+    {
+      approval_status: "Approved",
+      scoped_approvals: [approved, { type: "Enterprise", status: "Declined" }],
+    },
+    { approval_status: "Approved", scoped_approvals: [approved, approved] },
+    { approval_status: "New", scoped_approvals: [approved] },
+  ];
+  const { call } = await connect(() => ({
+    items: versions.map((version, index) => ({
+      id: "app-" + index,
+      name: "App",
+      versions: [version],
+    })),
+    total_items: versions.length,
+  }));
+  const result = await call("action1_list_available_updates", { approvalStatus: "approved" });
+  expect(result.data.updates).toMatchObject([{ id: "app-3" }]);
+});
+
+it.each([
+  { scope: { organization_id: "other" } },
+  { organization_ids: ["org", "other"] },
+  { versions: [{ scope: { organization_id: "other" } }] },
+  { versions: [{ configuration: { organization_ids: ["other"] } }] },
+])("rejects out-of-scope update data", async (mismatch) => {
+  const { call } = await connect(() => ({
+    items: [{ id: "private-id", name: "private-name", ...mismatch }],
+    total_items: 1,
+  }));
+  const result = await call("action1_list_available_updates");
+  expect(result.ok).toBe(false);
+  expect(JSON.stringify(result)).not.toContain("private-");
+});
 
 it("publishes read-only discovery for all new workflows without a tenant connection", async () => {
   const { client, fetchFn } = await connect(() => {
@@ -504,4 +699,41 @@ it("publishes read-only discovery for all new workflows without a tenant connect
   }
   expect(tools.every((t) => t.annotations?.readOnlyHint)).toBe(true);
   expect(fetchFn).not.toHaveBeenCalled();
+});
+
+it("signals a failed endpoint search to the MCP client and preserves the backoff", async () => {
+  const { client } = await connect(
+    () => new Response("internal error text", { status: 429, headers: { "retry-after": "120" } }),
+  );
+  const result = await client.callTool({ name: "action1_search_endpoints", arguments: {} });
+  expect(result.isError).toBe(true);
+  expect(result.structuredContent).toMatchObject({
+    ok: false,
+    retryAfterSeconds: 120,
+    error: { code: "ACTION1_RATE_LIMITED", retryable: true },
+  });
+  expect(JSON.stringify(result)).not.toContain("internal error text");
+});
+
+it("preserves scheduled trigger evidence without sending the raw instance to the runner tool", async () => {
+  const { call } = await connect((url) =>
+    url.pathname.endsWith("/instances/org")
+      ? {
+          items: [
+            {
+              id: "instance",
+              status: "Success",
+              trigger: "Scheduled",
+              start_time: "2026-05-18_10-15-00",
+              extra: "private",
+            },
+          ],
+        }
+      : { items: [] },
+  );
+  const result = await call("action1_find_automation_runner", {
+    approximateStartedAt: "2026-05-18T10:15:00Z",
+  });
+  expect(result.data.matches[0].runner.type).toBe("system_schedule");
+  expect(JSON.stringify(result)).not.toContain("private");
 });

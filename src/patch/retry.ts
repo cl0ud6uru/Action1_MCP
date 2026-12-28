@@ -67,6 +67,25 @@ export function isRetryableWindowsDownloadFailure(
   instanceStatus: unknown,
   rows: readonly unknown[],
 ): boolean {
+  return singleWindowsPackage(step) && confirmedFailure(step, instanceStatus, rows, transientCode);
+}
+
+export function isInstallerBusyFailure(
+  step: PatchStep,
+  instanceStatus: unknown,
+  rows: readonly unknown[],
+): boolean {
+  return confirmedFailure(step, instanceStatus, rows, (value) =>
+    value === 1618 || value === "1618" ? 1618 : undefined,
+  );
+}
+
+function confirmedFailure(
+  step: PatchStep,
+  instanceStatus: unknown,
+  rows: readonly unknown[],
+  parseCode: (value: unknown) => number | undefined,
+): boolean {
   const [endpoint] = rows;
   if (
     step.state !== "failed" ||
@@ -75,8 +94,7 @@ export function isRetryableWindowsDownloadFailure(
     !failed(instanceStatus) ||
     !record(endpoint) ||
     endpoint.id !== step.endpointId ||
-    !failed(endpoint.status) ||
-    !singleWindowsPackage(step)
+    !failed(endpoint.status)
   )
     return false;
 
@@ -92,7 +110,7 @@ export function isRetryableWindowsDownloadFailure(
       if (row !== endpoint && failed(row.status)) return false;
       continue;
     }
-    const code = transientCode(row.exit_code);
+    const code = parseCode(row.exit_code);
     if (code === undefined || (reason !== undefined && code !== reason)) return false;
     reason = code;
     if (failed(row.status)) confirmed = true;

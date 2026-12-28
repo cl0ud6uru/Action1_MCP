@@ -2,6 +2,7 @@ import { z } from "zod";
 import { Action1Error } from "../errors.js";
 import { identifier } from "../execution/policy.js";
 import { sanitizeObject } from "../security/redact.js";
+import { sameEndpointName } from "../services/endpointName.js";
 import { normalizeAutomationRun } from "../services/normalize.js";
 import { parseDateInput } from "../services/time.js";
 import type { AutomationRun } from "../types.js";
@@ -124,13 +125,6 @@ export async function listAutomationHistory(
   };
 }
 
-function sameName(left: string, right: string) {
-  const a = left.toLowerCase();
-  const b = right.toLowerCase();
-  // A short hostname can match an FQDN. Distinct qualified domains remain separate.
-  return a === b || ((!a.includes(".") || !b.includes(".")) && a.split(".")[0] === b.split(".")[0]);
-}
-
 // A null result means the source cannot establish whether this run matches.
 function matchesAutomationFilter(run: AutomationRun, query: Query): boolean | null {
   const time = run.startedAt.replace(/_(\d\d)-(\d\d)-(\d\d)$/, "T$1:$2:$3Z");
@@ -156,7 +150,7 @@ function matchesAutomationFilter(run: AutomationRun, query: Query): boolean | nu
   let unknown = !run.targetDetails?.length;
   for (const { id, name } of run.targetDetails ?? []) {
     if (query.endpointId && id && id !== query.endpointId) continue;
-    if (query.endpointName && name && !sameName(name, String(query.endpointName))) continue;
+    if (query.endpointName && name && !sameEndpointName(name, String(query.endpointName))) continue;
     if ((!query.endpointId || id) && (!query.endpointName || name)) return true;
     unknown = true;
   }

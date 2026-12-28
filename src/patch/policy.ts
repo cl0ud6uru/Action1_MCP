@@ -139,7 +139,11 @@ export const profileSchema = z
   .refine(
     (v) => !!v.nativeActionId !== !!v.updateSelection,
     "Set exactly one of updateSelection (profile-owned rules) or nativeActionId (legacy automation template)",
-  );
+  )
+  .refine((v) => !v.updateSelection || identifier.safeParse(nativeAuthorizationId(v)).success, {
+    path: ["id"],
+    message: "Profile ID is too long for its native authorization ID",
+  });
 export const patchPolicySchema = z
   .object({
     version: z.literal(1),
@@ -233,15 +237,21 @@ export const matchingUpdateSchema = z
   .strict();
 export type MatchingUpdate = z.infer<typeof matchingUpdateSchema>;
 export function wildcardMatch(name: string, pattern: string): boolean {
-  return new RegExp(
-    "^" +
-      pattern
-        .split("*")
-        .map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-        .join(".*") +
-      "$",
-    "i",
-  ).test(name);
+  // Only * has special meaning. Consume literal fragments left to right so
+  // repeated wildcards never create a backtracking regular expression.
+  const value = name.toLowerCase();
+  const parts = pattern.toLowerCase().split("*");
+  const prefix = parts[0]!;
+  if (parts.length === 1) return value === prefix;
+  const suffix = parts.at(-1)!;
+  if (!value.startsWith(prefix) || !value.endsWith(suffix)) return false;
+  let offset = prefix.length;
+  for (const part of parts.slice(1, -1)) {
+    const index = value.indexOf(part, offset);
+    if (index < 0) return false;
+    offset = index + part.length;
+  }
+  return offset <= value.length - suffix.length;
 }
 
 /**
@@ -251,7 +261,7 @@ export function wildcardMatch(name: string, pattern: string): boolean {
  * live missing-update evidence. Returns undefined for a legacy template profile,
  * which is still authorized by its approved automation entry.
  */
-export function nativeAuthorizationId(profile: PatchProfile): string {
+export function nativeAuthorizationId(profile: { id: string }): string {
   return `profile.${profile.id}.native`;
 }
 export function nativeAuthorization(profile: PatchProfile): NativeAuthorization | undefined {

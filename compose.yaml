@@ -4,6 +4,7 @@ services:
   action1-mcp:
     image: action1-mcp:latest
     restart: unless-stopped
+    stop_grace_period: 60s
     ports:
       - "${MCP_HOST_PORT:-3000}:3000"
     environment:

@@ -15,6 +15,7 @@ export type ToolEnvelope<T> =
     }
   | {
       ok: false;
+      retryAfterSeconds?: number;
       error: {
         code: ErrorCode;
         message: string;
@@ -90,6 +91,7 @@ export interface MissingUpdate {
 }
 
 export interface AutomationRun {
+  trigger?: "scheduled";
   automationName?: string | undefined;
   automationId?: string | undefined;
   runId?: string | undefined;

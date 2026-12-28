@@ -1,7 +1,6 @@
 import { Action1Error } from "../errors.js";
-import { redactSecrets } from "../security/redact.js";
 import { action1Paths } from "./endpoints.js";
-import { extractItems, getNextPage } from "./pagination.js";
+import { operationalPage } from "./pagination.js";
 import { readPage } from "./readPage.js";
 import {
   enterpriseVersion,
@@ -141,7 +140,7 @@ export class Action1Client {
     beforeDispatch?: () => void,
   ): Promise<unknown> {
     if (this.readVersion) throw new Error("The Action1 evidence reader cannot submit automations");
-    if (!organizationId || organizationId === "all")
+    if (!organizationId || /^(?:all|\.{1,2})$/i.test(organizationId))
       throw new Error("A specific organization is required");
     return this.request(
       "POST",
@@ -161,112 +160,49 @@ export class Action1Client {
     const pageSize = Number(query.limit ?? Math.min(maxItems, 100));
     let from = Number(query.from ?? 0);
     const items: T[] = [];
-    if (this.readVersion) {
-      let expected: number | null = null;
-      while (items.length < maxItems) {
-        const page = await readPage(
-          this,
-          path,
-          query,
-          from,
-          Math.min(pageSize, maxItems - items.length),
-        );
-        if (
-          expected !== null &&
-          ((page.total !== null && page.total !== expected) ||
-            (page.nextOffset === null
-              ? from + page.items.length !== expected
-              : page.nextOffset >= expected))
-        )
-          throw new Action1Error("ACTION1_API_ERROR", "Inventory total changed during pagination");
-        expected ??= page.total;
-        items.push(...(page.items as T[]));
-        if (page.nextOffset === null) break;
-        from = page.nextOffset;
-      }
-      return items;
-    }
-    const initialOffset = from;
-    let expectedTotal: number | undefined;
+    let expected: number | null = null;
+    let minimumTotal = 0;
+    let cursor: string | undefined;
     const cursors = new Set<string>();
-    let next: string | number | null = from;
-
-    while (next !== null && items.length < maxItems) {
-      const pageQuery: Record<string, QueryValue> =
-        typeof next === "string" && /^https?:\/\//i.test(next)
-          ? {}
-          : {
+    while (items.length < maxItems) {
+      const limit = Math.min(pageSize, maxItems - items.length);
+      const page = this.readVersion
+        ? await readPage(this, path, query, from, limit)
+        : operationalPage(
+            this,
+            path,
+            await this.get<unknown>(path, {
               ...query,
               from,
-              ...(typeof next === "string" && next ? { next_page: next } : {}),
-              limit: Math.min(pageSize, maxItems - items.length),
-            };
-      const payload = await this.get<unknown>(
-        typeof next === "string" && /^https?:\/\//i.test(next) ? next : path,
-        pageQuery,
-      );
-      if (requireCompleteEnvelope) {
-        // Execution planning must not mistake an unknown/error envelope for an
-        // empty inventory, or a full unpaginated page for a complete inventory.
-        const envelope =
-          payload && typeof payload === "object" && !Array.isArray(payload)
-            ? (payload as Record<string, unknown>)
-            : undefined;
-        const arrays = envelope
-          ? ["items", "data", "results", "endpoints", "organizations", "updates"].filter((k) =>
-              Array.isArray(envelope[k]),
-            )
-          : [];
-        if (!Array.isArray(payload) && arrays.length !== 1)
-          throw new Error("Unrecognized or ambiguous inventory envelope");
-        const page = extractItems<T>(payload);
-        const declared = envelope?.total_items ?? envelope?.total;
-        if (declared !== undefined) {
-          const total = Number(declared);
-          if (
-            !/^\d+$/.test(String(declared)) ||
-            !Number.isSafeInteger(total) ||
-            (expectedTotal !== undefined && total !== expectedTotal)
-          )
-            throw new Error("Inventory total changed or is malformed");
-          expectedTotal = total;
-        }
-        const received = initialOffset + items.length + page.length;
-        const more = getNextPage(payload, from, pageSize);
-        if (more !== null && !page.length) throw new Error("Inventory pagination made no progress");
-        if (expectedTotal !== undefined) {
-          if (
-            (page.length > 0 && received > expectedTotal) ||
-            (more === null && received < expectedTotal)
-          )
-            throw new Error("Inventory pagination disagrees with its declared total");
-        } else if (more === null && page.length >= Number(pageQuery.limit ?? pageSize))
-          throw new Error("Inventory completeness is unknown");
+              limit,
+              ...(cursor ? { next_page: cursor } : {}),
+            }),
+            from,
+            limit,
+            requireCompleteEnvelope,
+          );
+      cursor = "cursor" in page && typeof page.cursor === "string" ? page.cursor : undefined;
+      if (cursor) {
+        if (cursors.has(cursor))
+          throw new Action1Error("ACTION1_API_ERROR", "Repeated inventory page");
+        cursors.add(cursor);
       }
-      items.push(...extractItems<T>(payload));
-      next = getNextPage(payload, from, pageSize);
-      if (requireCompleteEnvelope && next !== null) {
-        // Follow the documented ResultPage offset on the original resource and
-        // retain the original filters. Action1 also emits /API/... relative links.
-        if (typeof next === "string" && /^(?:https?:|\/)/i.test(next)) {
-          next = this.pageOffset(path, next);
-        }
-        if (
-          (typeof next === "number" || /^\d+$/.test(next)) &&
-          Number(next) !== initialOffset + items.length
-        )
-          throw new Error("Inventory pagination skipped or repeated rows");
-        if (cursors.has(String(next))) throw new Error("Repeated inventory page");
-        cursors.add(String(next));
-      }
-      if (typeof next === "number") {
-        from = next;
-      } else if (typeof next === "string" && /^\d+$/.test(next)) {
-        from = Number(next);
-      }
+      expected ??= page.total;
+      minimumTotal = Math.max(minimumTotal, page.lowerBound ?? 0);
+      const end = from + page.items.length;
+      if (
+        (page.nextOffset === null && end < minimumTotal) ||
+        (expected !== null &&
+          (expected < minimumTotal ||
+            (page.total !== null && page.total !== expected) ||
+            (page.nextOffset === null ? end !== expected : end >= expected)))
+      )
+        throw new Action1Error("ACTION1_API_ERROR", "Inventory total changed during pagination");
+      items.push(...(page.items as T[]));
+      if (page.nextOffset === null) break;
+      from = page.nextOffset;
     }
-
-    return items.slice(0, maxItems);
+    return items;
   }
 
   private async request<T>(
@@ -297,7 +233,7 @@ export class Action1Client {
   }
 
   private async loadAccessToken(): Promise<string> {
-    const now = Date.now();
+    const now = this.nowFn();
     if (this.session.token && this.session.token.expiresAt - 60_000 > now) {
       return this.session.token.value;
     }
@@ -305,6 +241,7 @@ export class Action1Client {
     const response = await this.fetchToken(0);
 
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
       throw new Action1Error(
         "ACTION1_AUTH_FAILED",
         `Action1 authentication failed with HTTP ${response.status}`,
@@ -324,7 +261,7 @@ export class Action1Client {
       throw new Action1Error("ACTION1_AUTH_FAILED", "Invalid Action1 token response");
     this.session.token = {
       value: token.access_token,
-      expiresAt: Date.now() + Math.max(token.expires_in - 30, 1) * 1000,
+      expiresAt: this.nowFn() + Math.max(token.expires_in - 30, 1) * 1000,
     };
     return token.access_token;
   }
@@ -391,14 +328,19 @@ export class Action1Client {
     }
 
     if (!response.ok) {
-      const message = await response.text();
+      // Drop only the credential this response rejected. A concurrent request
+      // may already have refreshed it. Never replay the failed request.
+      if (response.status === 401 && this.session.token?.value === token) delete this.session.token;
+      await response.body?.cancel().catch(() => undefined);
       throw new Action1Error(
-        response.status === 403
-          ? "ACTION1_PERMISSION_DENIED"
-          : response.status === 404
-            ? "ACTION1_NOT_FOUND"
-            : "ACTION1_API_ERROR",
-        `Action1 API request failed with HTTP ${response.status}: ${redactSecrets(message)}`,
+        response.status === 401
+          ? "ACTION1_AUTH_FAILED"
+          : response.status === 403
+            ? "ACTION1_PERMISSION_DENIED"
+            : response.status === 404
+              ? "ACTION1_NOT_FOUND"
+              : "ACTION1_API_ERROR",
+        `Action1 API request failed with HTTP ${response.status}`,
         response.status >= 500,
         response.status,
         response.status === 429 ? retryAfterSeconds(response, this.nowFn()) : undefined,
@@ -413,6 +355,7 @@ export class Action1Client {
     fallbackSeconds: number | undefined,
     message: string,
   ): Promise<void> {
+    await response.body?.cancel().catch(() => undefined);
     const minimum = retryAfterSeconds(response, this.nowFn());
     // Longer waits are returned to the caller, never truncated into an early retry.
     if (fallbackSeconds === undefined || (minimum !== undefined && minimum > 60))

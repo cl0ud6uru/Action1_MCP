@@ -40,6 +40,7 @@ import {
 } from "./policy.js";
 import {
   browserVerified,
+  effectiveSeverities,
   exclusion,
   selectionFor,
   groupInventory,
@@ -54,7 +55,7 @@ import {
 } from "./evidence.js";
 
 import { resolveNativeScope, nativePackageEvidence, checkPlanScope } from "./nativeScope.js";
-import { isRetryableWindowsDownloadFailure } from "./retry.js";
+import { isInstallerBusyFailure, isRetryableWindowsDownloadFailure } from "./retry.js";
 import { packageSelectionDescription } from "../mcp/contract.js";
 
 export const planPatchSchema = z
@@ -203,12 +204,20 @@ export interface PatchJob {
 const unsettled = (s: PatchStep) =>
   ["preparing", "waiting_approval", "submitted", "unknown"].includes(s.state);
 
-function reservedIds(job: PatchJob): Set<string> {
+function reservedIds(job: PatchJob, execution: ExecutionService): Set<string> {
   const ids = new Set(job.steps.filter(unsettled).map((step) => step.endpointId));
   if (job.state === "running") {
     for (const step of job.steps) if (step.state === "queued") ids.add(step.endpointId);
     for (const target of job.targets)
       if (job.campaign || target.state === "pending_reboot") ids.add(target.id);
+  } else {
+    // Stopping dispatch does not finish a remote reboot. The execution worker
+    // continues reconnect verification even after this job stops polling.
+    for (const step of job.steps) {
+      if (step.kind !== "reboot" || step.state !== "succeeded" || step.rebootVerifiedAt) continue;
+      const run = execution.findByRequestId(step.requestId);
+      if (!run || execution.occupiesRebootSlot(run)) ids.add(step.endpointId);
+    }
   }
   return ids;
 }
@@ -306,6 +315,7 @@ export class PatchService {
   private chain: Promise<unknown> = Promise.resolve();
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking: Promise<void> | undefined;
+  private lastDispatchJobId?: string;
   private planning = new Map<string, Promise<void>>();
   private closing = false;
   constructor(
@@ -431,7 +441,7 @@ export class PatchService {
   private standaloneGuard(entry: ApprovedAction, ids: string[]): void {
     for (const job of this.jobs.values()) {
       if (job.profile.organizationId !== entry.organizationId) continue;
-      const reserved = reservedIds(job);
+      const reserved = reservedIds(job, this.execution);
       const blocked = ids.some((id) => {
         if (!reserved.has(id)) return false;
         const target = job.targets.find((candidate) => candidate.id === id);
@@ -453,7 +463,7 @@ export class PatchService {
     this.save(job);
   }
   private recordStandaloneReboot(
-    entry: DispatchEntry,
+    entry: Pick<DispatchEntry, "id" | "organizationId">,
     endpointId: string,
     verifiedAt: string,
   ): void {
@@ -641,9 +651,7 @@ export class PatchService {
             id: profile.id,
             name: profile.name,
             mode: profile.mode,
-            includeSecuritySeverities:
-              profile.updateSelection?.includeSecuritySeverities ??
-              (profile.mode === "critical" ? ["Critical"] : undefined),
+            includeSecuritySeverities: effectiveSeverities(profile),
             retryTransientDownloads: profile.retryTransientDownloads === true,
             campaignWaveSize: campaignWaveSize(profile, policy.campaigns),
             nativePackagesOnly: profile.nativePackagesOnly === true,
@@ -690,10 +698,22 @@ export class PatchService {
       ],
     });
   }
-  byRequestId(requestId: string, requester: string): unknown {
-    const job = [...this.jobs.values()].find(
-      (j) => j.requestId === requestId && j.requester === requester,
+  private findRequest(requestId: string, requester?: string): PatchJob | undefined {
+    // Older journals hashed the original UUID spelling. Keep that spelling on
+    // replay and prefer exact matches if legacy records differ only in case.
+    const key = requestId.toLowerCase();
+    const matches = [...this.jobs.values()].filter(
+      (job) =>
+        job.requestId.toLowerCase() === key &&
+        (requester === undefined || job.requester === requester),
     );
+    const exact = matches.find((job) => job.requestId === requestId);
+    if (!exact && matches.length > 1)
+      throw new ExecutionRejection("request_id_conflict", "Ambiguous legacy request ID");
+    return exact ?? matches[0];
+  }
+  byRequestId(requestId: string, requester: string): unknown {
+    const job = this.findRequest(requestId, requester);
     if (!job) throw new Error("Patch plan not found");
     return job.campaign ? this.campaignView(job.id, requester) : this.summary(job.id, requester);
   }
@@ -892,8 +912,9 @@ export class PatchService {
       const input = planCampaignSchema.parse(raw);
       input.packageIds?.sort();
       if (input.endpointIds) input.endpointIds.sort();
+      const prior = this.findRequest(input.requestId);
+      if (prior) input.requestId = prior.requestId;
       const requestHash = fingerprint({ input, requester, campaign: true });
-      const prior = [...this.jobs.values()].find((job) => job.requestId === input.requestId);
       if (prior) {
         if (prior.requestHash !== requestHash)
           throw new ExecutionRejection(
@@ -970,8 +991,9 @@ export class PatchService {
     const allowReboots = campaign && "allowReboots" in input && input.allowReboots === true;
     input.packageIds?.sort();
     if (input.endpointIds) input.endpointIds.sort();
+    const prior = this.findRequest(input.requestId);
+    if (prior) input.requestId = prior.requestId;
     const hash = fingerprint({ input, requester, ...(campaign ? { campaign } : {}) });
-    const prior = [...this.jobs.values()].find((j) => j.requestId === input.requestId);
     if (prior && prior.id !== existing?.id) {
       if (prior.requestHash !== hash)
         throw new ExecutionRejection(
@@ -1300,6 +1322,14 @@ export class PatchService {
     this.event(job, "Planned exact endpoints and updates; no actions submitted");
     return this.view(job.id, requester);
   }
+  private unresolvedStandalone(run: Run): boolean {
+    return (
+      !run.patch &&
+      !["blocked", "rejected"].includes(run.state) &&
+      !(run.state === "pending" && time(run.expiresAt) <= this.now()) &&
+      (!run.terminalResult || this.execution.occupiesRebootSlot(run))
+    );
+  }
   start(id: string, requester: string): Promise<unknown> {
     return this.serial(async () => {
       if (this.closing) throw new Error("Patch service is stopping");
@@ -1357,7 +1387,7 @@ export class PatchService {
       for (const other of this.jobs.values()) {
         if (other.id === job.id || other.profile.organizationId !== job.profile.organizationId)
           continue;
-        const ids = reservedIds(other);
+        const ids = reservedIds(other, this.execution);
         if (job.targets.some((t) => ids.has(t.id)))
           throw new Error("An endpoint is reserved by another patch job or unresolved execution");
       }
@@ -1375,26 +1405,17 @@ export class PatchService {
         // preparation/approval cannot slip between the overlap check and start.
         for (const run of this.execution.allRuns()) {
           if (
-            run.patch ||
             run.organizationId !== job.profile.organizationId ||
+            !this.unresolvedStandalone(run) ||
             !run.targets.some((t) => job.targets.some((j) => j.id === t.id))
-          )
-            continue;
-          if (
-            run.terminalResult ||
-            ["blocked", "rejected"].includes(run.state) ||
-            (run.state === "pending" && time(run.expiresAt) <= this.now())
           )
             continue;
           if (!["submitted", "succeeded", "failed"].includes(run.state))
             throw new Error("Existing standalone run requires resolution");
-          const status = (await this.execution.status(run.id, run.requester)) as {
-            instance?: { status?: string; end_time?: string };
-          };
-          if (
-            !/^(Success|Failed|Error|Completed)$/i.test(status.instance?.status ?? "") ||
-            !Number.isFinite(time(status.instance?.end_time))
-          )
+          // Only the execution journal confirms every endpoint result and,
+          // for a reboot, settlement of its separate verification window.
+          await this.execution.status(run.id, run.requester);
+          if (this.unresolvedStandalone(this.execution.get(run.id)))
             throw new Error("Standalone run is still active");
         }
       } catch {
@@ -1470,12 +1491,9 @@ export class PatchService {
         .some(
           (other) =>
             other.id !== run.id &&
-            !other.patch &&
             other.organizationId === run.organizationId &&
             other.targets.some((t) => t.id === step.endpointId) &&
-            !other.terminalResult &&
-            !["blocked", "rejected"].includes(other.state) &&
-            !(other.state === "pending" && time(other.expiresAt) <= this.now()),
+            this.unresolvedStandalone(other),
         )
     )
       throw new ExecutionRejection("execution_unresolved", "Standalone execution overlaps");
@@ -1633,7 +1651,13 @@ export class PatchService {
   }
   private async tickOnce(): Promise<void> {
     if (this.closing) return;
-    for (const job of this.jobs.values()) {
+    // Share one admission across jobs, rotating so a long campaign cannot
+    // starve another job. Every job still receives its monitoring pass.
+    let admitted = false;
+    const jobs = [...this.jobs.values()];
+    const first = jobs.findIndex((job) => job.id === this.lastDispatchJobId) + 1;
+    for (let index = 0; index < jobs.length; index++) {
+      const job = jobs[(first + index) % jobs.length]!;
       if (job.state === "planned" && this.now() >= time(job.expiresAt)) {
         job.state = "expired";
         for (const step of job.steps) step.state = "cancelled";
@@ -1835,7 +1859,9 @@ export class PatchService {
               new ExecutionRejection("patch_deadline", "Insufficient dispatch time"),
             );
             step.error = step.preflightFailure.message;
-          } else if (job.state === "running") {
+          } else if (job.state === "running" && !admitted) {
+            admitted = true;
+            this.lastDispatchJobId = job.id;
             if (step.kind !== "reboot") target.state = "running";
             delete job.settledAt;
             delete target.scanObserved;
@@ -2097,7 +2123,12 @@ export class PatchService {
     }
     step.runId = run.id;
     if (run.state === "pending") {
-      if (time(run.expiresAt) <= this.now()) {
+      // A stop may race preparation before the run is visible to cancelPatch.
+      // Recheck when recovering that same pending run after a restart.
+      if (job.state !== "running") {
+        this.execution.cancelPatch(job.id);
+        step.state = "cancelled";
+      } else if (time(run.expiresAt) <= this.now()) {
         step.state = "failed";
         step.error = "Human approval expired";
       } else step.state = "waiting_approval";
@@ -2177,15 +2208,7 @@ export class PatchService {
       step.error = "Action1 reported execution failure; see collected output";
       // Only complete, consistent structured evidence can authorize another attempt.
       const hint = step.kind === "native" ? nativeFailureHint(step.output, rows) : undefined;
-      const exitCodes = rows
-        .map((r) => (r as Record<string, unknown> | null)?.exit_code)
-        .filter((value) => value != null);
-      const installerBusy =
-        /^(Failed|Error)$/i.test(status) &&
-        /^(Failed|Error)$/i.test(String(evidence.instance.status)) &&
-        step.detailsComplete &&
-        exitCodes.length > 0 &&
-        exitCodes.every((code) => code === 1618 || code === "1618");
+      const installerBusy = isInstallerBusyFailure(step, evidence.instance.status, rows);
       const transientDownload =
         job.profile.retryTransientDownloads === true &&
         isRetryableWindowsDownloadFailure(step, evidence.instance.status, rows);
@@ -2356,51 +2379,45 @@ export class PatchService {
         browserVerified(s.kind as "chrome" | "edge", s.output ?? "", s.updates),
     );
     // Action1's live inventory can change without exposing a scan timestamp.
-    // For browser-only jobs, independently verified installed versions plus a
-    // precise inventory delta prove freshness for this requested scope. Keep
-    // native jobs and no-op/empty initial samples on the scan-evidence path.
-    const browserSelectedIds = new Set(browsers.flatMap((s) => s.updates.map((u) => u.id)));
-    const browserInventoryChanged =
-      browsers.length > 0 &&
-      steps.every((s) => s.kind === "chrome" || s.kind === "edge") &&
-      browserOk &&
-      browsers.every(
-        (s) => s.terminalConfirmed && s.updates.length > 0 && Number.isFinite(time(s.completedAt)),
-      ) &&
-      time(fresh.checkedAt) >= completed &&
-      [...browserSelectedIds].every(
-        (id) =>
-          target.baseline.updates.some((u) => u.id === id) &&
-          !fresh.updates.some((u) => u.id === id),
-      ) &&
-      target.baseline.updates
-        .filter((u) => !browserSelectedIds.has(u.id))
-        .every((before) =>
-          fresh.updates.some(
-            (after) => after.id === before.id && after.metadataHash === before.metadataHash,
-          ),
-        );
+    // Browser routes also require unrelated inventory records to remain intact
+    // when inferring freshness from a delta, even with a successful scan status.
     const selectedIds = new Set(steps.flatMap((step) => step.updates.map((update) => update.id)));
     // The failure check above already required exact successful replacements
     // for any failed or cancelled attempt. Keep those attempts in the journal.
     const effectiveSteps = steps.filter((step) => !["failed", "cancelled"].includes(step.state));
     const selectedInventoryChanged =
       effectiveSteps.length > 0 &&
+      (!browsers.length ||
+        target.baseline.updates.every(
+          (before) =>
+            selectedIds.has(before.id) ||
+            fresh.updates.some(
+              (after) => after.id === before.id && after.metadataHash === before.metadataHash,
+            ),
+        )) &&
       effectiveSteps.every(
         (step) =>
           step.state === "succeeded" &&
           step.terminalConfirmed &&
+          step.updates.length > 0 &&
           Number.isFinite(time(step.completedAt)),
       ) &&
-      /^(SUCCESS|COMPLETED)$/i.test(fresh.scanStatus) &&
       time(fresh.checkedAt) >= completed &&
       [...selectedIds].every(
         (id) =>
           target.baseline.updates.some((update) => update.id === id) &&
           !fresh.updates.some((update) => update.id === id),
       );
-    const inventoryVerified = freshScan || browserInventoryChanged || selectedInventoryChanged;
-    if ((!inventoryVerified && steps.length > 0) || remaining.length || !browserOk) {
+    const browserInventoryChanged =
+      selectedInventoryChanged &&
+      browserOk &&
+      effectiveSteps.every((step) => step.kind === "chrome" || step.kind === "edge");
+    const inventoryVerified =
+      freshScan ||
+      browserInventoryChanged ||
+      (selectedInventoryChanged && /^(SUCCESS|COMPLETED)$/i.test(fresh.scanStatus));
+    const needsFreshInventory = steps.length > 0 || !fresh.updates.length;
+    if ((!inventoryVerified && needsFreshInventory) || remaining.length || !browserOk) {
       target.state = "awaiting_fresh_inventory";
       target.note = !inventoryVerified
         ? "Need a successful scan observed after completion; last_seen alone is not scan evidence"
